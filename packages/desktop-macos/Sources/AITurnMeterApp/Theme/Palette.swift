@@ -12,34 +12,34 @@ enum WickPalette {
     NSColor(srgbRed: r, green: g, blue: b, alpha: a)
   }
 
-  /// Brand foreground accent (warm Wick amber-copper)
+  /// Brand foreground accent (classic macOS blue)
   static let accent = dynamic(
-    light: srgb(0.769, 0.318, 0.039), // #C4510A
-    dark: srgb(0.969, 0.631, 0.231)   // #F7A13B
+    light: srgb(0.039, 0.376, 0.878), // #0A60E0
+    dark: srgb(0.302, 0.639, 1.000)   // #4DA3FF
   )
 
   /// Solid brand fill suitable behind `.white` text
   static let accentFill = dynamic(
-    light: srgb(0.831, 0.353, 0.051), // #D45A0D
-    dark: srgb(0.788, 0.322, 0.043)   // #C9520B
+    light: srgb(0.071, 0.404, 0.902), // #1267E6
+    dark: srgb(0.145, 0.478, 0.957)   // #257AF4
   )
 
-  /// Popover hover card top gradient stop
-  static let cardTop = dynamic(
-    light: srgb(0.855, 0.388, 0.082), // #DA6315
-    dark: srgb(0.761, 0.314, 0.051)   // #C2500D
+  /// Popover hover card subtle translucent tint fill
+  static let cardHoverFill = dynamic(
+    light: srgb(0.071, 0.404, 0.902, 0.06),
+    dark: srgb(0.302, 0.639, 1.000, 0.10)
   )
 
-  /// Popover hover card bottom gradient stop
-  static let cardBottom = dynamic(
-    light: srgb(0.659, 0.235, 0.035), // #A83C09
-    dark: srgb(0.545, 0.180, 0.024)   // #8B2E06
+  /// Popover hover card hairline border stroke
+  static let cardHoverBorder = dynamic(
+    light: srgb(0.071, 0.404, 0.902, 0.20),
+    dark: srgb(0.302, 0.639, 1.000, 0.28)
   )
 
   /// Daily & hourly usage bars
   static let chartBar = dynamic(
-    light: srgb(0.839, 0.463, 0.157), // #D67628
-    dark: srgb(0.898, 0.573, 0.243)   // #E5923E
+    light: srgb(0.290, 0.565, 0.886), // #4A90E2
+    dark: srgb(0.255, 0.490, 0.796)   // #417DCB
   )
 
   /// Normal quota progress fill (cool teal, distinct from amber warning)
@@ -104,8 +104,8 @@ enum WickPalette {
 
   /// Sidebar selected row background
   static let sidebarSelected = dynamic(
-    light: srgb(0.769, 0.318, 0.039, 0.12),
-    dark: srgb(0.969, 0.631, 0.231, 0.18)
+    light: srgb(0.071, 0.404, 0.902, 0.11),
+    dark: srgb(0.302, 0.639, 1.000, 0.18)
   )
 
   /// Empty heatmap cell background
@@ -117,10 +117,10 @@ enum WickPalette {
   static func heatmapColor(level: Double) -> Color {
     let clamped = min(1.0, max(0.0, level))
     if clamped <= 0 { return heatmapEmpty }
-    let alpha = 0.24 + 0.76 * clamped
+    let alpha = 0.22 + 0.78 * clamped
     return dynamic(
-      light: srgb(0.831, 0.353, 0.051, alpha),
-      dark: srgb(0.969, 0.610, 0.210, alpha)
+      light: srgb(0.071, 0.404, 0.902, alpha),
+      dark: srgb(0.282, 0.608, 0.996, alpha)
     )
   }
 

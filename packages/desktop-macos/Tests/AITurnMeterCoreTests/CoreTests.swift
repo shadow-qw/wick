@@ -4,6 +4,12 @@ import Testing
 
 @Suite("AITurnMeterCore Tests")
 struct AITurnMeterCoreTests {
+  @Test("Partial turns are excluded from full pricing coverage")
+  func pricingCoverage() {
+    #expect(UsageTotals().fullyPricedPct == nil)
+    #expect(UsageTotals(turnCount: 4, pricedTurnCount: 3, unpricedTurnCount: 2).fullyPricedPct == 50)
+  }
+
   @Test("Inline status distinguishes missing ports, pending pages and actual mounted replies")
   func inlinePageStatus() throws {
     func entry(_ fields: String) throws -> StatusAppEntry {
@@ -426,6 +432,9 @@ struct AITurnMeterCoreTests {
   }
 
   private func makeCard(
+    account: String? = nil,
+    stale: Bool = false,
+    primaryExpired: Bool = false,
     providerName: String? = nil,
     currencySymbol: String? = nil,
     isExternal: Bool? = nil,
@@ -433,7 +442,7 @@ struct AITurnMeterCoreTests {
     billingSummary: CardBillingSummary? = nil
   ) -> CodexBarCardSnapshot {
     CodexBarCardSnapshot(
-      accountEmail: nil,
+      accountEmail: account,
       planTitle: nil,
       quotaWindows: quotaWindows,
       resetCreditsText: nil,
@@ -461,8 +470,33 @@ struct AITurnMeterCoreTests {
       isExternal: isExternal,
       providerName: providerName,
       currencySymbol: currencySymbol,
+      stale: stale,
+      primaryExpired: primaryExpired,
       billingSummary: billingSummary
     )
+  }
+
+  @Test("Account changes and historical data cannot trigger false quota events")
+  func quotaIdentityAndExpiry() {
+    var evaluator = QuotaAlertEvaluator()
+    func sample(_ name: String, _ value: Double, stale: Bool = false, reset: Double? = nil) -> CodexBarCardSnapshot {
+      makeCard(account: name, stale: stale, quotaWindows: [
+        CardQuotaWindow(id: "5h", title: "Gemini", remainingPct: value, resetAtMs: reset)
+      ])
+    }
+    func events(_ card: CodexBarCardSnapshot) -> [QuotaAlertEvent] {
+      evaluator.evaluate(usage: UsageSummaryResponse(cards: ["antigravity": card]), apps: [:])
+    }
+    #expect(events(sample("a", 4)).isEmpty)
+    #expect(events(sample("b", 99)).isEmpty)
+    #expect(events(sample("b", 4, stale: true)).isEmpty)
+    #expect(events(sample("b", 4, reset: 1)).isEmpty)
+    #expect(events(sample("B", 4)).count == 1)
+    #expect(events(sample("b", 99)).first?.title.contains("已重置") == true)
+    #expect(sample("b", 4, stale: true).livePrimary() == nil)
+    #expect(sample("b", 4, reset: 1).livePrimary() == nil)
+    let weekly = CardQuotaWindow(id: "weekly", title: "周", remainingPct: 89)
+    #expect(makeCard(primaryExpired: true, quotaWindows: [weekly]).livePrimary() == nil)
   }
 
   @Test("QuotaAlertEvaluator triggers low-quota, escalation, reset recovery, and deduplicates")
@@ -1284,7 +1318,7 @@ struct AITurnMeterCoreTests {
       apps: [:],
       displayNames: ["claude": "Claude Desktop"]
     )
-    #expect(alerts.map(\.dedupeKey) == ["quota:claude:claude-5h:critical"])
+    #expect(alerts.map(\.dedupeKey) == ["quota:claude:\("dev@anthropic.example".hashValue):claude-5h:critical"])
   }
 
   @Test("UsageQueryKey and UsageFetchGate prevent filter-mismatch UI and CSV exports during force refresh")
@@ -1322,6 +1356,10 @@ struct AITurnMeterCoreTests {
       ) == true
     )
 
+    #expect(UsageFetchGate.shouldSkipFetch(
+      silent: true, forceRefresh: false, inFlightIsForce: false, loading: true,
+      activeScope: codex30, lastScope: codex30, elapsedSinceLastStart: 9
+    ))
     let respAll7 = UsageSummaryResponse(days: 7, tool: nil)
     let respCodex7 = UsageSummaryResponse(days: 7, tool: "codex")
     let respCodex30 = UsageSummaryResponse(days: 30, tool: "codex")
@@ -1437,6 +1475,10 @@ struct AITurnMeterCoreTests {
 
   @Test("PrivacyRedactor masks costs, tokens, emails, and workspace paths when enabled")
   func privacyRedactorMasksSensitiveValues() {
+    let name = "Antigravity (alice)"
+    #expect(PrivacyRedactor.quotaTitle(name, id: "overview-antigravity-0", enabled: true) == "Antigravity · 账号 1")
+    #expect(PrivacyRedactor.quotaTitle(name, id: "overview-antigravity-0", enabled: false) == name)
+    #expect(PrivacyRedactor.quotaTitle("Codex (work)", id: "overview-codex-acc-1", enabled: true) == "Codex · 账号 2")
     #expect(PrivacyRedactor.redactCost("$12.34", enabled: false) == "$12.34")
     #expect(PrivacyRedactor.redactCost("$12.34", enabled: true) == "$••")
     #expect(PrivacyRedactor.redactCost("¥88.00", enabled: true) == "¥••")
@@ -1493,7 +1535,7 @@ struct AITurnMeterCoreTests {
     _ = eval.evaluate(usage: UsageSummaryResponse(cards: ["codex": makeCard(rem: 80, pace: 80)]), apps: [:], now: hour10)
     // Pace deficit: elapsed = 30% (pacePct 70), remaining = 55 -> deficit = 15 >= 10 -> triggers pace once
     let pace1 = eval.evaluate(usage: UsageSummaryResponse(cards: ["codex": makeCard(rem: 55, pace: 70)]), apps: [:], now: hour10)
-    #expect(pace1.map(\.dedupeKey) == ["pace:codex:5h"])
+    #expect(pace1.map(\.dedupeKey) == ["pace:codex:\("dev@example.com".hashValue):5h"])
     // Subsequent poll with same/slightly lower remainingPct > rearmPct must NOT re-emit pace
     let pace2 = eval.evaluate(usage: UsageSummaryResponse(cards: ["codex": makeCard(rem: 52, pace: 68)]), apps: [:], now: hour10)
     #expect(pace2.isEmpty)

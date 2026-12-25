@@ -375,20 +375,21 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
       if candidateKeys.isEmpty {
         return (nil, nil, true)
       }
-    } else if vm.popoverSelection != "all", vm.isToolEnabled(vm.popoverSelection) {
-      candidateKeys = [vm.popoverSelection] + vm.allQuotaProviderKeys.filter { $0 != vm.popoverSelection }
+    } else if vm.popoverSelection != "all" {
+      candidateKeys = [vm.popoverSelection]
     } else {
       candidateKeys = vm.allQuotaProviderKeys
     }
     for key in candidateKeys {
       guard vm.isToolEnabled(key) else { continue }
-      if let windows = vm.usageData?.cards?[key]?.quotaWindows, !windows.isEmpty {
-        let primary = vm.quotaDisplayMode.displayPct(fromRemaining: windows[0].remainingPct)
-        let secondary = windows.count > 1 ? vm.quotaDisplayMode.displayPct(fromRemaining: windows[1].remainingPct) : nil
+      if let card = vm.usageData?.cards?[key], let first = card.livePrimary() {
+        let primary = vm.quotaDisplayMode.displayPct(fromRemaining: first.remainingPct)
+        let next = card.quotaWindows?.dropFirst().first
+        let secondary = next.flatMap { $0.isCurrent(at: Date()) ? vm.quotaDisplayMode.displayPct(fromRemaining: $0.remainingPct) : nil }
         return (primary, secondary, !vm.daemonOnline)
       }
     }
-    return (nil, nil, !vm.daemonOnline)
+    return (nil, nil, true)
   }
 
   private func resolvedMenuBarIcon() -> NSImage {
@@ -444,7 +445,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
           lines.append("\(meta.name): 已暂停")
         } else if let card = vm.usageData?.cards?[meta.key] {
           let sym = card.resolvedCurrencySymbol
-          if let firstWin = card.quotaWindows?.first {
+          if let firstWin = card.livePrimary() {
             let pct = Int(vm.quotaDisplayMode.displayPct(fromRemaining: firstWin.remainingPct).rounded())
             let costPart: String = {
               if vm.quotaDisplayMode == .used {

@@ -190,6 +190,12 @@ function truncateText(text, maxChars = 28) {
   return `${points.slice(0, Math.max(4, maxChars - 1)).join('')}…`;
 }
 
+function receiptFormatters(privacy) {
+  return privacy
+    ? { tokens: () => '•••', money: () => '•••' }
+    : { tokens: formatTokens, money: formatReceiptMoney };
+}
+
 function receiptTitleForScope(scope) {
   if (scope === 'week') return '7 日 AI 账单';
   if (scope === 'month') return '30 日 AI 账单';
@@ -199,23 +205,24 @@ function receiptTitleForScope(scope) {
 /**
  * Render clean thermal-paper style ASCII receipt matching the Magpie editorial bill structure.
  * @param {object} receipt
- * @param {{ currency?: string, usdToCny?: number, hideProjects?: boolean, punchlineIndex?: number, metric?: 'cost' | 'tokens' }} [opts]
+ * @param {{ currency?: string, usdToCny?: number, hideProjects?: boolean, privacy?: boolean, punchlineIndex?: number, metric?: 'cost' | 'tokens' }} [opts]
  */
 export function renderReceiptAscii(
   receipt,
-  { currency = 'both', usdToCny = 7, hideProjects = false, metric = 'cost' } = {}
+  { currency = 'both', usdToCny = 7, hideProjects = false, privacy = false, metric = 'cost' } = {}
 ) {
+  const { tokens, money } = receiptFormatters(privacy);
   const W = 48;
   const hr = '-'.repeat(W);
-  const fmt = (val) => formatReceiptMoney(val, { currency, usdToCny });
+  const fmt = (val) => money(val, { currency, usdToCny });
   const fmtLine = (val) => {
     if (typeof val !== 'number' || !Number.isFinite(val)) return 'N/A';
-    return currency === 'cny' ? formatReceiptMoney(val, { currency: 'cny', usdToCny }) : formatReceiptMoney(val, { currency: 'usd', usdToCny });
+    return currency === 'cny' ? money(val, { currency: 'cny', usdToCny }) : money(val, { currency: 'usd', usdToCny });
   };
   const totals = receipt.totals || {};
   const usesTokens = metric === 'tokens';
   const fmtMetricLine = (priced, costUsd, totalTokens) =>
-    usesTokens ? formatTokens(totalTokens) : priced ? fmtLine(costUsd) : '未定价';
+    usesTokens ? tokens(totalTokens) : priced ? fmtLine(costUsd) : '未定价';
   const title = receiptTitleForScope(receipt.scope);
   const dateDisplay =
     receipt.scope === 'day'
@@ -243,7 +250,7 @@ export function renderReceiptAscii(
     padRow('开具', issuedDisplay, W),
     hr,
     usesTokens ? '                  TOKEN 总量' : '                   API 总费用',
-    `              ${usesTokens ? formatTokens(totals.totalTokens) : fmt(totals.estimatedCostUsd)}`,
+    `              ${usesTokens ? tokens(totals.totalTokens) : fmt(totals.estimatedCostUsd)}`,
     usesTokens ? '          按本地采集统计 · 非 API 计费' : '             按 API 价格折算 · 非发票',
     hr,
     padRow('连续使用', `${receipt.streakDays || 0} 天`, W),
@@ -284,7 +291,7 @@ export function renderReceiptAscii(
     } else {
       items.slice(0, 14).forEach((item, idx) => {
         const name =
-          hideProjects && receipt.groupBy === 'project'
+          (privacy || hideProjects) && receipt.groupBy === 'project'
             ? `PROJECT #${idx + 1}`
             : truncateText(String(item.label || '').toUpperCase(), 28);
         lines.push(padRow(`• ${name}`, fmtMetricLine(item.priced, item.estimatedCostUsd, item.totalTokens), W));
@@ -294,9 +301,9 @@ export function renderReceiptAscii(
   }
 
   lines.push(hr);
-  lines.push(padRow('TOKEN 总量', formatTokens(totals.totalTokens), W));
-  lines.push(padRow('输入', formatTokens(totals.totalInputTokens), W));
-  lines.push(padRow('输出', formatTokens(totals.outputTokens), W));
+  lines.push(padRow('TOKEN 总量', tokens(totals.totalTokens), W));
+  lines.push(padRow('输入', tokens(totals.totalInputTokens), W));
+  lines.push(padRow('输出', tokens(totals.outputTokens), W));
   lines.push(
     padRow(
       '缓存命中率',
@@ -307,15 +314,15 @@ export function renderReceiptAscii(
   if (!usesTokens && typeof totals.cacheSavingsUsd === 'number' && totals.cacheSavingsUsd >= 0.00005) {
     lines.push(padRow('缓存节省', fmt(totals.cacheSavingsUsd), W));
   }
-  if (!usesTokens && receipt.roi && receipt.roi.planFeeUsd > 0 && typeof receipt.roi.multiplier === 'number') {
+  if (!privacy && !usesTokens && receipt.roi && receipt.roi.planFeeUsd > 0 && typeof receipt.roi.multiplier === 'number') {
     const roiTag = receipt.roi.prorated ? '订阅回本(折算)' : '订阅回本';
-    lines.push(padRow(roiTag, `${receipt.roi.multiplier.toFixed(1)}× (${fmtLine(receipt.roi.planFeeUsd)})`, W));
+    lines.push(padRow(roiTag, `${receipt.roi.unpricedTurnCount ? '≥' : ''}${receipt.roi.multiplier.toFixed(1)}× (${fmtLine(receipt.roi.planFeeUsd)})`, W));
   }
   if (!usesTokens && currency !== 'usd') {
     lines.push(padRow('折算汇率', `1 USD = ${rate} CNY`, W));
   }
   if (!usesTokens && totals.unpricedTurnCount > 0) {
-    lines.push(`${totals.unpricedTurnCount} 次请求没有价格`);
+    lines.push(`${totals.unpricedTurnCount} 轮未完整计价`);
   }
   lines.push(hr);
   lines.push('      在 macOS 上统计每个 Agent 的 AI 用量');
@@ -339,12 +346,13 @@ function escapeXml(str) {
  * flat top edge, crisp bottom serrated teeth, hero total, streak/ratio block,
  * and 2-level AGENT -> MODEL breakdown.
  * @param {object} receipt
- * @param {{ theme?: 'paper' | 'dark', currency?: string, usdToCny?: number, hideProjects?: boolean, punchlineIndex?: number, metric?: 'cost' | 'tokens' }} [opts]
+ * @param {{ theme?: 'paper' | 'dark', currency?: string, usdToCny?: number, hideProjects?: boolean, privacy?: boolean, punchlineIndex?: number, metric?: 'cost' | 'tokens' }} [opts]
  */
 export function renderReceiptSvg(
   receipt,
-  { theme = 'paper', currency = 'both', usdToCny = 7, hideProjects = false, metric = 'cost' } = {}
+  { theme = 'paper', currency = 'both', usdToCny = 7, hideProjects = false, privacy = false, metric = 'cost' } = {}
 ) {
+  const { tokens, money } = receiptFormatters(privacy);
   const dark = theme === 'dark';
   const paperBg = dark ? '#181A1F' : '#F6F4EE';
   const ink = dark ? '#F2F3F5' : '#171717';
@@ -356,23 +364,23 @@ export function renderReceiptSvg(
   const totals = receipt.totals || {};
   const usesTokens = metric === 'tokens';
   const fmtMetricSvg = (priced, costUsd, totalTokens) =>
-    usesTokens ? formatTokens(totalTokens) : priced ? fmtSingle(costUsd) : '未定价';
+    usesTokens ? tokens(totalTokens) : priced ? fmtSingle(costUsd) : '未定价';
 
   const fmtSingle = (usd) => {
     if (typeof usd !== 'number' || !Number.isFinite(usd)) return 'N/A';
-    if (currency === 'cny') return formatReceiptMoney(usd, { currency: 'cny', usdToCny: rate });
-    return formatReceiptMoney(usd, { currency: 'usd', usdToCny: rate });
+    if (currency === 'cny') return money(usd, { currency: 'cny', usdToCny: rate });
+    return money(usd, { currency: 'usd', usdToCny: rate });
   };
 
   const heroPrimary = usesTokens
-    ? formatTokens(totals.totalTokens)
+    ? tokens(totals.totalTokens)
     : currency === 'cny'
-      ? formatReceiptMoney(totals.estimatedCostUsd, { currency: 'cny', usdToCny: rate })
-      : formatReceiptMoney(totals.estimatedCostUsd, { currency: 'usd', usdToCny: rate });
+      ? money(totals.estimatedCostUsd, { currency: 'cny', usdToCny: rate })
+      : money(totals.estimatedCostUsd, { currency: 'usd', usdToCny: rate });
   const heroSecondary = usesTokens
-    ? `输入 ${formatTokens(totals.totalInputTokens)} · 输出 ${formatTokens(totals.outputTokens)}`
+    ? `输入 ${tokens(totals.totalInputTokens)} · 输出 ${tokens(totals.outputTokens)}`
     : currency === 'both' && typeof totals.estimatedCostUsd === 'number'
-      ? `≈ ${formatReceiptMoney(totals.estimatedCostUsd, { currency: 'cny', usdToCny: rate })} · 1:${rate}`
+      ? `≈ ${money(totals.estimatedCostUsd, { currency: 'cny', usdToCny: rate })} · 1:${rate}`
       : null;
 
   const useHierarchy =
@@ -405,7 +413,7 @@ export function renderReceiptSvg(
 
   const hasUnpriced = !usesTokens && (totals.unpricedTurnCount || 0) > 0;
   const hasSavings = !usesTokens && (totals.cacheSavingsUsd || 0) > 0;
-  const hasRoi = Boolean(!usesTokens && receipt.roi && receipt.roi.planFeeUsd > 0 && typeof receipt.roi.multiplier === 'number');
+  const hasRoi = Boolean(!privacy && !usesTokens && receipt.roi && receipt.roi.planFeeUsd > 0 && typeof receipt.roi.multiplier === 'number');
   const cardBodyH =
     126 + // Header + Date/Issued
     (heroSecondary ? 128 : 112) + // Hero total
@@ -544,7 +552,7 @@ export function renderReceiptSvg(
   } else {
     flatItems.forEach((item, idx) => {
       const label =
-        hideProjects && receipt.groupBy === 'project'
+        (privacy || hideProjects) && receipt.groupBy === 'project'
           ? `PROJECT #${idx + 1}`
           : truncateText(String(item.label || '').toUpperCase(), 25);
       parts.push(`<circle cx="${padX + 5}" cy="${y - 4}" r="3" fill="${ink}"/>`);
@@ -564,9 +572,9 @@ export function renderReceiptSvg(
   // Section 5: Bottom Token Summary
   y += 22;
   const tokenRows = [
-    ['TOKEN 总量', formatTokens(totals.totalTokens)],
-    ['输入', formatTokens(totals.totalInputTokens)],
-    ['输出', formatTokens(totals.outputTokens)],
+    ['TOKEN 总量', tokens(totals.totalTokens)],
+    ['输入', tokens(totals.totalInputTokens)],
+    ['输出', tokens(totals.outputTokens)],
     [
       '缓存命中率',
       totals.cacheRatePct !== null && totals.cacheRatePct !== undefined ? `${Math.round(totals.cacheRatePct)}%` : '--',
@@ -577,7 +585,7 @@ export function renderReceiptSvg(
   }
   if (hasRoi) {
     const roiTitle = receipt.roi.prorated ? '订阅回本(折算)' : '订阅回本';
-    tokenRows.push([roiTitle, `${receipt.roi.multiplier.toFixed(1)}× (${fmtSingle(receipt.roi.planFeeUsd)})`]);
+    tokenRows.push([roiTitle, `${receipt.roi.unpricedTurnCount ? '≥' : ''}${receipt.roi.multiplier.toFixed(1)}× (${fmtSingle(receipt.roi.planFeeUsd)})`]);
   }
   for (const [k, v] of tokenRows) {
     addText(padX, y, k, { size: 11.5, fill: muted, family: sans });
@@ -585,7 +593,7 @@ export function renderReceiptSvg(
     y += 22;
   }
   if (hasUnpriced) {
-    addText(padX, y + 2, `${totals.unpricedTurnCount} 次请求没有价格`, { size: 10, fill: subtle, family: sans });
+    addText(padX, y + 2, `${totals.unpricedTurnCount} 轮未完整计价`, { size: 10, fill: subtle, family: sans });
     y += 18;
   }
   y += 8;

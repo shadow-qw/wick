@@ -86,7 +86,8 @@ extension MeterViewModel {
       cards: usageData?.cards ?? [:],
       todayFallback: todaySummary,
       latestTurn: bestTurn?.turn,
-      useSampleFallback: useSampleFallback
+      useSampleFallback: useSampleFallback,
+      focusedProvider: useSampleFallback ? nil : popoverSelection
     )
   }
 
@@ -268,33 +269,30 @@ extension MeterViewModel {
     postConfig(body, quietBanner: true)
   }
 
-  /// Fire cost budget notifications once per day/week/month when a configured budget is exceeded.
+  /// Rolling budgets rearm when usage drops below the limit.
   func evaluateCostBudgetAlerts() {
-    guard alertManager.enabled else { return }
+    guard masterEnabled, alertManager.enabled else { return }
     let now = Date()
     guard !alertConfig.isWithinQuietHours(now) else { return }
     guard let budgets = usageData?.costBudgets else { return }
     let todayKey = MeterFormat.isoDayString(from: now)
     let monthKey = String(todayKey.prefix(7))
-    let weekKey = {
-      let cal = Calendar.current
-      let week = cal.component(.weekOfYear, from: now)
-      let year = cal.component(.yearForWeekOfYear, from: now)
-      return "\(year)-W\(week)"
-    }()
     let checks: [(CostBudgetStatus?, String, String, String)] = [
       (budgets.daily, "daily", "今日", todayKey),
-      (budgets.weekly, "weekly", "本周", weekKey),
+      (budgets.weekly, "weekly", "近 7 日", "rolling7d"),
       (budgets.monthly, "monthly", "本月", monthKey),
     ]
     for (status, kind, label, periodKey) in checks {
-      guard let status, status.exceeded else { continue }
       let dedupeKey = "atm.budgetAlerted.\(kind).\(periodKey)"
+      guard let status, status.exceeded else {
+        if kind == "weekly", status != nil { UserDefaults.standard.removeObject(forKey: dedupeKey) }
+        continue
+      }
       guard !UserDefaults.standard.bool(forKey: dedupeKey) else { continue }
       UserDefaults.standard.set(true, forKey: dedupeKey)
       alertManager.postAdHoc(
         title: "\(label)成本预算已超出",
-        body: String(format: "%@已用 $%.2f，预算 $%.2f（%.0f%%）", label, status.usedUsd, status.limitUsd, status.pct),
+        body: String(format: "%@已用 %@$%.2f，预算 $%.2f（%.0f%%）", label, status.amountPrefix, status.usedUsd, status.limitUsd, status.pct),
         dedupeKey: "cost-budget:\(kind):\(periodKey)"
       )
     }

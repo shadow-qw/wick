@@ -35,7 +35,7 @@ struct SessionTimelineSheetView: View {
           summaryBadge(label: "峰值上下文", value: PrivacyRedactor.redactTokens(MeterFormat.tokens(summary.peakInputTokens), enabled: viewModel.privacyMode))
           summaryBadge(label: "累计估算费用", value: PrivacyRedactor.redactCost(MeterFormat.usd(summary.totalCostUsd), enabled: viewModel.privacyMode))
           summaryBadge(
-            label: "5m TTL 掉落",
+            label: "疑似缓存失效",
             value: "\(summary.ttlDropCount) 次",
             highlight: summary.ttlDropCount > 0
           )
@@ -127,8 +127,8 @@ struct SessionTimelineSheetView: View {
             Image(systemName: "exclamationmark.triangle.fill")
               .font(.caption2)
             let gapMin = Int(((turn.gapFromPrevMs ?? 0) / 60_000).rounded())
-            let dropStr = turn.cacheDropPct.map { " (-\(Int($0.rounded()))%)" } ?? ""
-            Text("间隔 \(gapMin)m 缓存疑似失效\(dropStr)")
+            let dropStr = turn.cacheDropPct.map { " · 命中率下降 \(MeterFormat.pct($0).dropLast()) 个百分点" } ?? ""
+            Text("间隔 \(gapMin) 分钟 · 疑似缓存失效\(dropStr)")
               .font(.caption2.weight(.medium))
           }
           .padding(.horizontal, 6)

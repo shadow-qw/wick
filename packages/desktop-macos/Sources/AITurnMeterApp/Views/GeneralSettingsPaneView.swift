@@ -131,7 +131,7 @@ struct GeneralSettingsPaneView: View {
                   .frame(width: 62)
                   .font(.system(size: 11.5))
                   .onSubmit { saveBudgets() }
-                Text("周")
+                Text("近 7 日")
                   .font(.system(size: 11))
                   .foregroundColor(.secondary)
                 TextField("不限", text: Binding(
@@ -153,18 +153,22 @@ struct GeneralSettingsPaneView: View {
                 if let d = budgets.daily {
                   let usedStr = PrivacyRedactor.redactCost(MeterFormat.usd(d.usedUsd), enabled: vm.privacyMode)
                   let limStr = PrivacyRedactor.redactCost(MeterFormat.usd(d.limitUsd), enabled: vm.privacyMode)
-                  Text("今日 \(usedStr) / \(limStr) (\(Int(d.pct.rounded()))%)")
+                  Text("今日 \(d.amountPrefix)\(usedStr) / \(limStr) (\(Int(d.pct.rounded()))%)")
                     .font(.system(size: 10.5))
                     .foregroundColor(d.exceeded ? .red : .secondary)
                 }
                 if let w = budgets.weekly {
                   let usedStr = PrivacyRedactor.redactCost(MeterFormat.usd(w.usedUsd), enabled: vm.privacyMode)
                   let limStr = PrivacyRedactor.redactCost(MeterFormat.usd(w.limitUsd), enabled: vm.privacyMode)
-                  Text("本周 \(usedStr) / \(limStr) (\(Int(w.pct.rounded()))%)")
+                  Text("近 7 日 \(w.amountPrefix)\(usedStr) / \(limStr) (\(Int(w.pct.rounded()))%)")
                     .font(.system(size: 10.5))
                     .foregroundColor(w.exceeded ? .red : .secondary)
                 }
                 Spacer()
+              }
+              if [budgets.daily, budgets.weekly, budgets.monthly].contains(where: { ($0?.unpricedTurnCount ?? 0) > 0 }) {
+                Text("部分调用未计价，已用金额为下限")
+                  .font(.caption).foregroundColor(WickPalette.warning)
               }
               if let magpie = budgets.magpie, magpie.trailing7dTurns > 0 {
                 HStack(spacing: 12) {
@@ -590,7 +594,7 @@ private struct GeneralAdvancedSettingsSection: View {
                 .textFieldStyle(.roundedBorder)
                 .font(.system(size: 11))
                 .frame(width: 64)
-                TextField("周 $", text: Binding(
+                TextField("7 日 $", text: Binding(
                   get: { toolBudgetTexts[k]?.weekly ?? "" },
                   set: { val in
                     var cur = toolBudgetTexts[k] ?? ("", "", "")
@@ -616,7 +620,7 @@ private struct GeneralAdvancedSettingsSection: View {
                 .frame(width: 64)
                 Spacer()
                 if let used = snap?.daily ?? snap?.weekly ?? snap?.monthly {
-                  Text("已用 \(PrivacyRedactor.redactCost(MeterFormat.usd(used.usedUsd), enabled: vm.privacyMode)) (\(Int(used.pct.rounded()))%)")
+                  Text("已用 \(used.amountPrefix)\(PrivacyRedactor.redactCost(MeterFormat.usd(used.usedUsd), enabled: vm.privacyMode)) (\(Int(used.pct.rounded()))%)")
                     .font(.system(size: 10.5).monospacedDigit())
                     .foregroundColor(used.exceeded ? .orange : .secondary)
                 }
@@ -660,7 +664,7 @@ private struct GeneralAdvancedSettingsSection: View {
                     Spacer()
                     Button(unpricedCopied ? "已复制模板" : "复制 JSON 模板") {
                       var dict: [String: [String: Double]] = [:]
-                      for item in unpriced {
+                      for item in unpriced where item.model.lowercased() != "unknown" {
                         dict[item.model] = [
                           "inputPerMTok": 0,
                           "cachedInputPerMTok": 0,
@@ -680,17 +684,17 @@ private struct GeneralAdvancedSettingsSection: View {
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
                   }
-                  ForEach(unpriced.prefix(20)) { row in
+                  ForEach(unpriced) { row in
                     HStack(spacing: 6) {
                       Text(row.tool ?? "-")
                         .font(.system(size: 10, weight: .medium))
                         .foregroundColor(.secondary)
                         .frame(width: 68, alignment: .leading)
-                      Text(row.model)
+                      Text(row.model.lowercased() == "unknown" ? "未识别模型" : row.model)
                         .font(.system(size: 10.5, design: .monospaced))
                         .lineLimit(1)
                       Spacer()
-                      Text("\(row.turnCount ?? 0) 次")
+                      Text("\(row.turnCount ?? 0) 轮")
                         .font(.system(size: 10.5).monospacedDigit())
                         .foregroundColor(.secondary)
                     }

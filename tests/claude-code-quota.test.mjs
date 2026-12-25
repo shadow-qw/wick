@@ -1746,7 +1746,11 @@ test('pricing: official Claude 5.x rates, Haiku 5.5 per-request 100K tier, no bo
         { m: 'mystery-model', b: 'le_100k', c: 1, in: 1e6, u: 1e6, cr: 0, cw5: 0, cw1h: 0, out: 1e6 },
       ],
     });
-    const t = store.getUsageSummary({ days: 30, tool: 'claude', nowMs: Date.parse('2026-11-22T00:00:00Z') }).totals;
+    const usage = store.getUsageSummary({ days: 30, tool: 'claude', nowMs: Date.parse('2026-11-22T00:00:00Z') });
+    const t = usage.totals;
+    assert.equal(usage.cards.claude.month.unpricedTurnCount, 1);
+    const missing = store.getUnpricedModels();
+    assert.deepEqual(missing.map(r => [r.model, r.turnCount, r.totalTokens]), [['mystery-model', 1, 2e6]]);
     assert.equal(t.estimatedCostUsd, 4);
     assert.equal(t.unpricedTurnCount, 1, 'the unpriced part shows up in "N 次请求没有价格"');
   } finally {

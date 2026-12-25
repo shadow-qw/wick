@@ -105,6 +105,11 @@ public struct UsageTotals: Decodable {
   public let pricedTurnCount: Int
   public let unpricedTurnCount: Int
 
+  public var fullyPricedPct: Double? {
+    guard turnCount > 0 else { return nil }
+    return 100 * Double(max(0, turnCount - unpricedTurnCount)) / Double(turnCount)
+  }
+
   public init(
     turnCount: Int = 0,
     callCount: Int = 0,
@@ -228,7 +233,10 @@ public struct CardWindowMetrics: Decodable {
   public let totalTokens: Int
   public let turnCount: Int
 
-  public init(costUsd: Double?, totalTokens: Int, turnCount: Int) {
+  public let unpricedTurnCount: Int?
+
+  public init(costUsd: Double?, totalTokens: Int, turnCount: Int, unpricedTurnCount: Int? = nil) {
+    self.unpricedTurnCount = unpricedTurnCount
     self.costUsd = costUsd
     self.totalTokens = totalTokens
     self.turnCount = turnCount
@@ -384,6 +392,11 @@ public struct CardQuotaWindow: Decodable, Identifiable {
   public let windowSeconds: Double?
   public let resetAtMs: Double?
   public let runoutSec: Double?
+
+  public func isCurrent(at now: Date) -> Bool {
+    guard let resetAtMs else { return true }
+    return resetAtMs > now.timeIntervalSince1970 * 1000
+  }
 
   public var healthLevel: QuotaHealthLevel {
     QuotaHealthLevel.quotaHealth(remainingPct: remainingPct)
@@ -569,6 +582,16 @@ public struct CodexBarCardSnapshot: Decodable {
   public let statusText: String?
   public let footnote: String?
   public let stale: Bool?
+  public let primaryExpired: Bool?
+
+  /// Compact indicators must not silently substitute the next (e.g. weekly) window.
+  public func livePrimary(at now: Date = Date()) -> CardQuotaWindow? {
+    guard stale != true, primaryExpired != true, let first = quotaWindows?.first,
+          first.remainingPct.isFinite, first.isCurrent(at: now) else { return nil }
+    return first
+  }
+
+  public let quotaFetchedAtMs: Double?
   public let needsAuth: Bool?
   public let accountEmail: String?
   public let planTitle: String?
@@ -642,6 +665,8 @@ public struct CodexBarCardSnapshot: Decodable {
     statusText: String? = nil,
     footnote: String? = nil,
     stale: Bool? = nil,
+    primaryExpired: Bool? = nil,
+    quotaFetchedAtMs: Double? = nil,
     billingSummary: CardBillingSummary? = nil,
     breakdowns: [CardBreakdownSection]? = nil,
     needsAuth: Bool? = nil,
@@ -661,6 +686,8 @@ public struct CodexBarCardSnapshot: Decodable {
     self.statusText = statusText
     self.footnote = footnote
     self.stale = stale
+    self.primaryExpired = primaryExpired
+    self.quotaFetchedAtMs = quotaFetchedAtMs
     self.accountEmail = accountEmail
     self.planTitle = planTitle
     self.quotaWindows = quotaWindows
@@ -741,6 +768,8 @@ public struct CostBudgetStatus: Decodable {
   public let usedUsd: Double
   public let pct: Double
   public let exceeded: Bool
+  public let unpricedTurnCount: Int?
+  public var amountPrefix: String { (unpricedTurnCount ?? 0) > 0 ? "≥" : "" }
 }
 
 public struct MagpieUsageSnapshot: Decodable {
@@ -771,9 +800,11 @@ public struct CostBudgetsSnapshot: Decodable {
 
 public struct RoiEntrySnapshot: Decodable, Equatable {
   public let planFeeUsd: Double
-  public let apiCostUsd: Double
+  public let apiCostUsd: Double?
+  public let unpricedTurnCount: Int?
+  public var incomplete: Bool { (unpricedTurnCount ?? 0) > 0 }
   public let multiplier: Double?
-  public let netSavingsUsd: Double
+  public let netSavingsUsd: Double?
   public let prorated: Bool?
 }
 
@@ -882,7 +913,7 @@ public enum UsageFetchGate {
     if activeScope != lastScope { return false }
     if !silent { return false }
     if inFlightIsForce { return true }
-    return loading && elapsedSinceLastStart < 0.5
+    return loading
   }
 
   public static func shouldAcceptResponse(
@@ -1215,7 +1246,14 @@ public struct AnalyticsHourlyBucket: Decodable, Identifiable {
   public let activeMinutes: Double
 }
 
+public struct CacheGapSummary: Decodable {
+  public let turns: Int
+  public let ratePct: Double?
+}
+
 public struct AnalyticsCacheDiagnostics: Decodable {
+  public let shortGap: CacheGapSummary?
+  public let longGap: CacheGapSummary?
   public let avgCacheRatePct: Double?
   public let ttlDropCount: Int
   public let totalCacheReadTokens: Int
@@ -1228,6 +1266,7 @@ public struct UsageAnalyticsResponse: Decodable {
   public let tool: String?
   public let turnCount: Int
   public let activeMinutes: Double
+  public let cloudTurnCount: Int?
   public let activeHours: Double
   public let activeDays: Int
   public let avgMinutesPerActiveDay: Double
@@ -1717,15 +1756,22 @@ public struct QuotaAlertEvaluator: Sendable {
     lastSentAtByDedupeKey.removeAll()
   }
 
-  private mutating func seedUsageBaseline(cards: [String: CodexBarCardSnapshot]) {
+  private func quotaKey(_ provider: String, _ card: CodexBarCardSnapshot, _ win: CardQuotaWindow) -> String {
+    // Dedupe is process-local. Avoid putting emails in notification identifiers.
+    let identity = card.accountEmail?.lowercased() ?? card.accounts?.first(where: { $0.isActive == true })?.id
+    let suffix = identity.map { ":\($0.hashValue)" } ?? ""
+    return "\(provider)\(suffix):\(win.id)"
+  }
+
+  private mutating func seedUsageBaseline(cards: [String: CodexBarCardSnapshot], now: Date) {
     let budgetWarnRatio = max(0.05, min(0.99, config.budgetWarningPct / 100.0))
     let budgetCritRatio = max(budgetWarnRatio, min(1.0, config.budgetCriticalPct / 100.0))
     for providerKey in cards.keys.sorted() {
       guard providerKey != "all", let card = cards[providerKey] else { continue }
 
-      for win in card.quotaWindows ?? [] {
+      for win in card.quotaWindows ?? [] where card.stale != true && win.isCurrent(at: now) {
         guard win.remainingPct.isFinite else { continue }
-        let windowKey = "\(providerKey):\(win.id)"
+        let windowKey = quotaKey(providerKey, card, win)
         lastRemainingByWindow[windowKey] = win.remainingPct
         switch QuotaHealthLevel.quotaHealth(
           remainingPct: win.remainingPct,
@@ -1807,7 +1853,7 @@ public struct QuotaAlertEvaluator: Sendable {
     let hasRealCards = cards?.keys.contains(where: { $0 != "all" }) ?? false
 
     if !hasSeededBaseline && hasRealCards, let cards = cards {
-      seedUsageBaseline(cards: cards)
+      seedUsageBaseline(cards: cards, now: now)
       hasSeededBaseline = true
       if !hasSeededAppsBaseline && !apps.isEmpty {
         seedAppsBaseline(apps: apps)
@@ -1859,9 +1905,9 @@ public struct QuotaAlertEvaluator: Sendable {
           ?? card.providerShortName
           ?? providerKey
 
-        for win in card.quotaWindows ?? [] {
+        for win in card.quotaWindows ?? [] where card.stale != true && win.isCurrent(at: now) {
           guard win.remainingPct.isFinite else { continue }
-          let windowKey = "\(providerKey):\(win.id)"
+          let windowKey = quotaKey(providerKey, card, win)
           let previousRemaining = lastRemainingByWindow[windowKey]
           lastRemainingByWindow[windowKey] = win.remainingPct
 
@@ -1869,7 +1915,7 @@ public struct QuotaAlertEvaluator: Sendable {
              prev < Self.resetPreviousMaxPct,
              win.remainingPct >= Self.resetRefillMinPct {
             alertedQuotaTiersByWindow[windowKey] = []
-            let dedupeKey = "quota-reset:\(providerKey):\(win.id)"
+            let dedupeKey = "quota-reset:\(windowKey)"
             if !inQuietHours, shouldEmit(dedupeKey: dedupeKey, now: now) {
               events.append(QuotaAlertEvent(
                 dedupeKey: dedupeKey,
@@ -1901,7 +1947,7 @@ public struct QuotaAlertEvaluator: Sendable {
               alertedTiers.insert("warning")
               alertedTiers.insert("critical")
               alertedQuotaTiersByWindow[windowKey] = alertedTiers
-              let dedupeKey = "quota:\(providerKey):\(win.id):critical"
+              let dedupeKey = "quota:\(windowKey):critical"
               if !inQuietHours, shouldEmit(dedupeKey: dedupeKey, now: now) {
                 events.append(QuotaAlertEvent(
                   dedupeKey: dedupeKey,
@@ -1914,7 +1960,7 @@ public struct QuotaAlertEvaluator: Sendable {
             if !alertedTiers.contains("warning") {
               alertedTiers.insert("warning")
               alertedQuotaTiersByWindow[windowKey] = alertedTiers
-              let dedupeKey = "quota:\(providerKey):\(win.id):warning"
+              let dedupeKey = "quota:\(windowKey):warning"
               if !inQuietHours, shouldEmit(dedupeKey: dedupeKey, now: now) {
                 events.append(QuotaAlertEvent(
                   dedupeKey: dedupeKey,
@@ -1944,7 +1990,7 @@ public struct QuotaAlertEvaluator: Sendable {
                 if !alertedTiers.contains("pace") {
                   alertedTiers.insert("pace")
                   alertedQuotaTiersByWindow[windowKey] = alertedTiers
-                  let dedupeKey = "pace:\(providerKey):\(win.id)"
+                  let dedupeKey = "pace:\(windowKey)"
                   if !inQuietHours, shouldEmit(dedupeKey: dedupeKey, now: now) {
                     events.append(QuotaAlertEvent(
                       dedupeKey: dedupeKey,

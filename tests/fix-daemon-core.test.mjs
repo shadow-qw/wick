@@ -386,6 +386,9 @@ test('quota: Antigravity marks transient RPC failures with _errorKind=network an
     });
     assert.equal(agCalls, 2);
     assert.equal(q2.antigravity.quotaWindows[0].remainingPct, 80);
+    assert.equal(q2.antigravity.stale, true);
+    assert.equal(q2.antigravity.fetchedAtMs, baseNow);
+    assert.equal(q2.all.quotaWindows.some((w) => w.id.startsWith('overview-antigravity')), false);
 
     // Because Antigravity is in anyTransientFailure, cache TTL dropped to 5s (not 45s):
     // querying 6s after q2 must trigger a retry rather than returning 45s cache

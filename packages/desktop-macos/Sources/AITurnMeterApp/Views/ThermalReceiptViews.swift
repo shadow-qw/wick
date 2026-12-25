@@ -418,11 +418,11 @@ private struct ThermalReceiptCardView: View {
           kvRow("缓存节省", privacyMode ? "$••" : fmtSingleMoney(saved))
         }
         if !usesTokenMetric, let roi = receipt.roi {
-          let multText = privacyMode ? "••x" : (roi.multiplier.map { String(format: "%.2fx", $0) } ?? "--")
+          let multText = privacyMode ? "••x" : (roi.multiplier.map { (roi.incomplete ? "≥" : "") + String(format: "%.2fx", $0) } ?? "待定价")
           kvRow(roi.prorated == true ? "订阅回本 (折算)" : "订阅回本 (ROI)", multText)
         }
         if receipt.totals.unpricedTurnCount > 0 {
-          Text("\(receipt.totals.unpricedTurnCount) 次请求没有价格")
+          Text("\(receipt.totals.unpricedTurnCount) 轮未完整计价")
             .font(.system(size: 10))
             .foregroundColor(subtleColor)
             .padding(.top, 2)
@@ -524,6 +524,7 @@ struct DailyReceiptSectionView: View {
   }
 
   private func saveReceiptPng(_ receipt: ReceiptDataResponse) {
+    let privateExport = vm.privacyMode
     guard let rendered = renderReceiptPngData(receipt) else {
       vm.bannerIsError = true
       vm.statusBanner = "渲染小票图片失败"
@@ -532,7 +533,7 @@ struct DailyReceiptSectionView: View {
     let panel = NSSavePanel()
     panel.allowedContentTypes = [.png]
     panel.nameFieldStringValue = "wick-receipt-\(receipt.date).png"
-    if panel.runModal() == .OK, let url = panel.url {
+    if panel.runModal() == .OK, let url = panel.url, privateExport == vm.privacyMode {
       do {
         try rendered.png.write(to: url, options: .atomic)
         vm.bannerIsError = false
@@ -687,7 +688,7 @@ struct DailyReceiptSectionView: View {
       }
 
       // Main Receipt Preview with Misty Forest Frame
-      if vm.receiptLoading && vm.receiptData == nil {
+      if vm.receiptLoading && vm.matchedReceiptData == nil {
         HStack {
           Spacer()
           ProgressView().controlSize(.small)
@@ -697,8 +698,7 @@ struct DailyReceiptSectionView: View {
           Spacer()
         }
         .padding(.vertical, 28)
-      } else if let receipt = vm.receiptData,
-                (vm.receiptError == nil || receipt.date == vm.receiptDate) {
+      } else if let receipt = vm.matchedReceiptData {
         VStack(spacing: 12) {
           if let err = vm.receiptError, !err.isEmpty {
             HStack(spacing: 8) {
@@ -854,8 +854,8 @@ struct DailyReceiptSectionView: View {
     }
     .onAppear {
       rateText = String(format: "%.4g", vm.receiptUsdToCny)
-      if vm.receiptData == nil || vm.receiptData?.date != vm.receiptDate || vm.receiptError != nil {
-        vm.fetchReceipt(silent: vm.receiptData != nil)
+      if !vm.receiptLoading && (vm.matchedReceiptData == nil || vm.receiptError != nil) {
+        vm.fetchReceipt(silent: vm.matchedReceiptData != nil)
       }
     }
   }

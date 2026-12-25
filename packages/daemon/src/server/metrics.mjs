@@ -8,7 +8,7 @@ export function computeCostBudgets({ store, config, nowMs }) {
       typeof store.getHostUsageBudget === 'function'
         ? store.getHostUsageBudget({ host: 'claude-magpie', nowMs })
         : null;
-    const hasMagpie = Boolean(magpieUsage && magpieUsage.trailing7dTurns > 0);
+    const hasMagpie = config.tools?.claude !== false && Boolean(magpieUsage && magpieUsage.trailing7dTurns > 0);
     const toolBudgetKeys = Object.keys(config.toolBudgets || {});
     const hasGlobalLimits =
       (Number.isFinite(config.costBudgetDailyUsd) && config.costBudgetDailyUsd > 0) ||
@@ -16,42 +16,44 @@ export function computeCostBudgets({ store, config, nowMs }) {
       (Number.isFinite(config.costBudgetMonthlyUsd) && config.costBudgetMonthlyUsd > 0);
     const hasLimits = hasGlobalLimits || toolBudgetKeys.length > 0;
     if (!hasLimits && !hasMagpie) return null;
-    const mk = (limit, used) =>
+    const mk = (limit, used, unpricedTurnCount = 0) =>
       Number.isFinite(limit) && limit > 0
         ? {
             limitUsd: limit,
+            unpricedTurnCount,
             usedUsd: Number((used || 0).toFixed(4)),
             pct: Number(Math.min(999, ((used || 0) / limit) * 100).toFixed(1)),
             exceeded: (used || 0) >= limit,
           }
         : null;
-    const usage = hasLimits ? store.getCostBudgetUsage({ nowMs }) : null;
+    const usage = hasLimits ? store.getCostBudgetUsage({ nowMs, enabledTools: config.tools }) : null;
     const byTool = {};
     if (usage?.byTool && toolBudgetKeys.length > 0) {
       for (const tk of toolBudgetKeys) {
+        if (config.tools?.[tk] === false) continue;
         const tb = config.toolBudgets[tk];
         const tu = usage.byTool[tk] || { todayCostUsd: 0, trailing7dCostUsd: 0, monthCostUsd: 0 };
-        const d = mk(tb?.dailyUsd, tu.todayCostUsd);
-        const w = mk(tb?.weeklyUsd, tu.trailing7dCostUsd);
-        const m = mk(tb?.monthlyUsd, tu.monthCostUsd);
+        const d = mk(tb?.dailyUsd, tu.todayCostUsd, tu.todayMissing);
+        const w = mk(tb?.weeklyUsd, tu.trailing7dCostUsd, tu.trailing7dMissing);
+        const m = mk(tb?.monthlyUsd, tu.monthCostUsd, tu.monthMissing);
         if (d || w || m) {
           byTool[tk] = { ...(d ? { daily: d } : {}), ...(w ? { weekly: w } : {}), ...(m ? { monthly: m } : {}) };
         }
       }
     }
     return {
-      daily: hasGlobalLimits ? mk(config.costBudgetDailyUsd, usage?.todayCostUsd) : null,
-      weekly: hasGlobalLimits ? mk(config.costBudgetWeeklyUsd, usage?.trailing7dCostUsd) : null,
+      daily: hasGlobalLimits ? mk(config.costBudgetDailyUsd, usage?.todayCostUsd, usage?.todayMissing) : null,
+      weekly: hasGlobalLimits ? mk(config.costBudgetWeeklyUsd, usage?.trailing7dCostUsd, usage?.trailing7dMissing) : null,
       ...(hasGlobalLimits && Number.isFinite(config.costBudgetMonthlyUsd) && config.costBudgetMonthlyUsd > 0
-        ? { monthly: mk(config.costBudgetMonthlyUsd, usage?.monthCostUsd) }
+        ? { monthly: mk(config.costBudgetMonthlyUsd, usage?.monthCostUsd, usage?.monthMissing) }
         : {}),
       ...(Object.keys(byTool).length > 0 ? { byTool } : {}),
       ...(hasMagpie
         ? {
             magpie: {
               ...magpieUsage,
-              daily: mk(config.costBudgetDailyUsd, magpieUsage.todayCostUsd),
-              weekly: mk(config.costBudgetWeeklyUsd, magpieUsage.trailing7dCostUsd),
+              daily: mk(config.costBudgetDailyUsd, magpieUsage.todayCostUsd, magpieUsage.todayMissing),
+              weekly: mk(config.costBudgetWeeklyUsd, magpieUsage.trailing7dCostUsd, magpieUsage.trailing7dMissing),
             },
           }
         : {}),
@@ -61,75 +63,84 @@ export function computeCostBudgets({ store, config, nowMs }) {
   }
 }
 
-export function computeUsageRoi({ config, usageSummary }) {
-  const fees = config.planFeesUsd || {};
-  const feeEntries = Object.entries(fees).filter(
-    ([tk, val]) => Number.isFinite(val) && val > 0 && config.tools[tk] !== false
-  );
-  if (feeEntries.length === 0) return null;
-  let totalFee = 0;
-  let totalApi = 0;
-  const byTool = {};
-  for (const [tk, fee] of feeEntries) {
-    const apiCost = usageSummary?.cards?.[tk]?.month?.costUsd ?? 0;
-    totalFee += fee;
-    totalApi += apiCost;
-    byTool[tk] = {
-      planFeeUsd: Number(fee.toFixed(2)),
-      apiCostUsd: Number(apiCost.toFixed(4)),
-      multiplier: Number((apiCost / fee).toFixed(2)),
-      netSavingsUsd: Number((apiCost - fee).toFixed(4)),
-    };
-  }
+// Missing rates give a lower bound. With no priced calls at all there is no estimate.
+function roiEntry(fee, cost, missing, hasPriced) {
+  const known = !missing || hasPriced;
   return {
-    total: {
-      planFeeUsd: Number(totalFee.toFixed(2)),
-      apiCostUsd: Number(totalApi.toFixed(4)),
-      multiplier: totalFee > 0 ? Number((totalApi / totalFee).toFixed(2)) : null,
-      netSavingsUsd: Number((totalApi - totalFee).toFixed(4)),
-    },
-    byTool,
+    planFeeUsd: Number(fee.toFixed(4)),
+    apiCostUsd: known ? Number(cost.toFixed(4)) : null,
+    multiplier: known ? Number((cost / fee).toFixed(2)) : null,
+    netSavingsUsd: known ? Number((cost - fee).toFixed(4)) : null,
+    unpricedTurnCount: missing,
   };
 }
 
-export function computeReceiptRoi({ config, receipt }) {
-  const fees = config.planFeesUsd || {};
-  const targetTools =
-    receipt.toolFilter && receipt.toolFilter !== 'all'
-      ? [receipt.toolFilter]
-      : Object.keys(fees).filter((tk) => config.tools[tk] !== false);
-  let monthlyFee = 0;
-  for (const tk of targetTools) {
-    const f = fees[tk];
-    if (Number.isFinite(f) && f > 0) monthlyFee += f;
+function subscriptionRoi(config, tool, getStats, fraction = 1) {
+  let fees = 0, cost = 0, missing = 0, hasPriced = false;
+  const byTool = {};
+  for (const [key, monthly] of Object.entries(config.planFeesUsd || {})) {
+    if (config.tools?.[key] === false || (tool && tool !== 'all' && tool !== key)) continue;
+    if (!Number.isFinite(monthly) || monthly <= 0) continue;
+    const fee = monthly * fraction;
+    const stats = getStats(key);
+    const amount = stats?.estimatedCostUsd ?? stats?.costUsd;
+    const incomplete = stats?.unpricedTurnCount || 0;
+    const priced = Number.isFinite(amount) && stats?.turnCount > 0;
+    fees += fee;
+    cost += amount ?? 0;
+    missing += incomplete;
+    hasPriced ||= priced;
+    byTool[key] = roiEntry(fee, amount ?? 0, incomplete, priced);
   }
-  if (!(monthlyFee > 0)) return null;
+  return fees > 0 ? { total: roiEntry(fees, cost, missing, hasPriced), byTool } : null;
+}
+
+export function computeUsageRoi({ config, usageSummary }) {
+  return subscriptionRoi(config, usageSummary.tool, (key) => usageSummary.cards?.[key]?.month);
+}
+
+export function computeReceiptRoi({ config, receipt }) {
   const spanDays = receipt.scope === 'week' ? 7 : receipt.scope === 'month' ? 30 : 1;
-  const prorated = receipt.scope !== 'month';
-  const planFeeUsd = Number(((monthlyFee * spanDays) / 30).toFixed(4));
-  const apiCostUsd = receipt?.totals?.estimatedCostUsd;
-  if (typeof apiCostUsd !== 'number' || !Number.isFinite(apiCostUsd) || !(planFeeUsd > 0)) return null;
-  return {
-    planFeeUsd,
-    apiCostUsd: Number(apiCostUsd.toFixed(4)),
-    multiplier: Number((apiCostUsd / planFeeUsd).toFixed(2)),
-    netSavingsUsd: Number((apiCostUsd - planFeeUsd).toFixed(4)),
-    prorated,
-  };
+  const roi = subscriptionRoi(config, receipt.toolFilter,
+    (key) => receipt.agentBreakdown?.find(row => row.tool === key), spanDays / 30);
+  return roi ? { ...roi.total, prorated: spanDays !== 30 } : null;
 }
 
 export function refreshCachedWindowsTime(windows, nowMs) {
   if (!Array.isArray(windows)) return [];
-  return windows.map((w) => {
-    if (!w || typeof w !== 'object') return w;
-    if (typeof w.resetAtMs === 'number' && Number.isFinite(w.resetAtMs)) {
-      if (w.resetAtMs <= nowMs) {
-        return { ...w, resetText: '预计已重置 · 切回账号后刷新' };
-      }
+  return windows.filter((w) => w && (!Number.isFinite(w.resetAtMs) || w.resetAtMs > nowMs)).map((w) => {
+    if (Number.isFinite(w.resetAtMs)) {
       return { ...w, resetText: `${formatDurationZh((w.resetAtMs - nowMs) / 1000)}后重置` };
     }
     return w;
   });
+}
+
+// Preserve the distinction between an expired session and a still-valid weekly window.
+function currentQuota(snapshot, nowMs) {
+  const quotaWindows = refreshCachedWindowsTime(snapshot.quotaWindows, nowMs);
+  const first = snapshot.quotaWindows?.[0];
+  if (Number.isFinite(first?.resetAtMs) && first.resetAtMs <= nowMs) {
+    return { ...snapshot, quotaWindows, primaryExpired: true, quotaHint: `${first.title || '额度'}待刷新` };
+  }
+  return { ...snapshot, quotaWindows };
+}
+
+export function staleQuotaFallback(previous, enabledTools, nowMs) {
+  if (!previous) return null;
+  const historical = (snap) => ({
+    ...currentQuota(snap, nowMs),
+    stale: true,
+    isActive: false,
+    fetchedAtMs: snap.fetchedAtMs ?? snap.quotaWindows?.[0]?.fetchedAtMs,
+  });
+  const raw = {};
+  for (const key of QUOTA_TOOL_KEYS) {
+    const snap = previous[key];
+    if (!snap || enabledTools?.[key] === false) continue;
+    raw[key] = { ...historical(snap), accounts: snap.accounts?.map(historical) };
+  }
+  return assembleAllQuotas(raw, enabledTools);
 }
 
 export function reconcileAndRecordQuotas({
@@ -153,8 +164,18 @@ export function reconcileAndRecordQuotas({
 
   for (const toolKey of QUOTA_TOOL_KEYS) {
     if (config.tools[toolKey] === false) continue;
-    const toolSnap = quotas[toolKey];
+    let toolSnap = quotas[toolKey];
     if (!toolSnap) continue;
+    const isAg = toolKey === 'antigravity';
+    if (isAg || toolSnap.stale) {
+      // A reset can occur during the in-memory cache TTL or the network failure grace period.
+      toolSnap = {
+        ...currentQuota(toolSnap, nowMs),
+        accounts: toolSnap.accounts?.map((acc) => currentQuota(acc, nowMs)),
+      };
+      nextRaw[toolKey] = toolSnap;
+      mutatedAccounts = true;
+    }
     const liveAccounts = Array.isArray(toolSnap.accounts) && toolSnap.accounts.length > 0
       ? toolSnap.accounts
       : toolSnap.accountEmail || (toolSnap.quotaWindows && toolSnap.quotaWindows.length > 0)
@@ -168,7 +189,7 @@ export function reconcileAndRecordQuotas({
               quotaHint: toolSnap.quotaHint || null,
               isActive: true,
               stale: Boolean(toolSnap.stale),
-              fetchedAtMs: nowMs,
+              fetchedAtMs: toolSnap.fetchedAtMs ?? nowMs,
               source: 'live',
             },
           ]
@@ -178,14 +199,15 @@ export function reconcileAndRecordQuotas({
     for (const acc of liveAccounts) {
       const accKey = (acc.accountEmail || acc.id || 'default').toLowerCase();
       liveKeys.add(accKey);
+      if (acc.stale || (isAg && (!acc.accountEmail || !acc.quotaWindows?.length))) continue;
       const customLabel = acc.label || profileLabelByKey.get(`${toolKey}:${accKey}`) || undefined;
       const payload = { ...acc, ...(customLabel ? { label: customLabel } : {}) };
       if (persist && (acc.accountEmail || (acc.quotaWindows && acc.quotaWindows.length > 0))) {
         try {
-          store.upsertAccountQuota(toolKey, accKey, payload, nowMs);
+          store.upsertAccountQuota(toolKey, accKey, payload, isAg ? acc.fetchedAtMs ?? nowMs : nowMs);
         } catch {}
       }
-      if (persist && !acc.stale) {
+      if (persist) {
         for (const w of acc.quotaWindows || []) {
           snapEntries.push({
             tool: toolKey,
@@ -203,7 +225,7 @@ export function reconcileAndRecordQuotas({
     }
 
     try {
-      const cachedRows = store.listAccountQuotas(toolKey);
+      const cachedRows = store.listAccountQuotas(toolKey).filter((row) => !isAg || row.accountEmail);
       if (cachedRows.length > 0) {
         const merged = liveAccounts.map((acc) => {
           const k = (acc.accountEmail || acc.id || 'default').toLowerCase();
@@ -214,12 +236,11 @@ export function reconcileAndRecordQuotas({
         for (const row of cachedRows) {
           if (liveKeys.has(row.accountKey) || !row.snapshot) continue;
           merged.push({
-            ...row.snapshot,
+            ...currentQuota(row.snapshot, nowMs),
             id: row.accountKey,
             label: row.label || row.snapshot.label || profileLabelByKey.get(`${toolKey}:${row.accountKey}`) || null,
             accountEmail: row.accountEmail || row.snapshot.accountEmail || null,
             planTitle: row.planTitle || row.snapshot.planTitle || null,
-            quotaWindows: refreshCachedWindowsTime(row.snapshot.quotaWindows, nowMs),
             isActive: false,
             stale: true,
             fetchedAtMs: row.lastSeenAtMs,
@@ -231,15 +252,16 @@ export function reconcileAndRecordQuotas({
           const primary = merged[0];
           nextRaw[toolKey] = {
             ...toolSnap,
-            ...(liveAccounts.length === 0 && primary
+            ...(liveAccounts.length === 0 && !isAg
               ? {
                   accountEmail: primary.accountEmail,
                   planTitle: primary.planTitle,
                   quotaWindows: primary.quotaWindows,
+                  primaryExpired: primary.primaryExpired,
                   resetCreditsText: primary.resetCreditsText,
-                  stale: true,
                 }
               : {}),
+            ...(!liveAccounts.length ? { stale: true, fetchedAtMs: primary.fetchedAtMs } : {}),
             accounts: merged,
           };
           mutatedAccounts = true;

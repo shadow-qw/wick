@@ -390,6 +390,7 @@ public struct MenuBarRenderSnapshot {
   public let todayFallback: UsageTotals?
   public let latestTurn: TurnSummary?
   public let useSampleFallback: Bool
+  public let focusedProvider: String?
 
   public init(
     isActiveOverall: Bool,
@@ -398,7 +399,8 @@ public struct MenuBarRenderSnapshot {
     cards: [String: CodexBarCardSnapshot] = [:],
     todayFallback: UsageTotals? = nil,
     latestTurn: TurnSummary? = nil,
-    useSampleFallback: Bool = false
+    useSampleFallback: Bool = false,
+    focusedProvider: String? = nil
   ) {
     self.isActiveOverall = isActiveOverall
     self.orderedProviderKeys = orderedProviderKeys
@@ -407,6 +409,7 @@ public struct MenuBarRenderSnapshot {
     self.todayFallback = todayFallback
     self.latestTurn = latestTurn
     self.useSampleFallback = useSampleFallback
+    self.focusedProvider = focusedProvider
   }
 }
 
@@ -429,6 +432,13 @@ public enum MenuBarFormatter {
       ? ordered
       : config.selectedProviders.filter { ordered.contains($0) }
 
+    let quotaProviders: [String]
+    if config.selectedProviders.isEmpty, let focused = snapshot.focusedProvider, focused != "all" {
+      quotaProviders = targetProviders.filter { $0 == focused }
+    } else {
+      quotaProviders = targetProviders
+    }
+
     var segments: [String] = []
     var i = 0
     while i < config.items.count {
@@ -439,7 +449,7 @@ public enum MenuBarFormatter {
            (item == .billingAmount && next == .quotaPct) {
           let merged = formatMergedQuotaAndAmount(
             firstIsPct: item == .quotaPct,
-            targetProviders: targetProviders,
+            targetProviders: quotaProviders,
             config: config,
             quotaDisplayMode: quotaDisplayMode,
             snapshot: snapshot
@@ -454,7 +464,7 @@ public enum MenuBarFormatter {
 
       let part = formatSingleMetric(
         item,
-        targetProviders: targetProviders,
+        targetProviders: (item == .quotaPct || item == .billingAmount) ? quotaProviders : targetProviders,
         config: config,
         usageScope: usageScope,
         quotaDisplayMode: quotaDisplayMode,
@@ -467,6 +477,7 @@ public enum MenuBarFormatter {
     }
 
     if segments.isEmpty && !snapshot.useSampleFallback && config.items == [.quotaPct] {
+      if snapshot.focusedProvider != nil && snapshot.focusedProvider != "all" { return "—" }
       let fallbackCost = formatSingleMetric(
         .todayCost,
         targetProviders: targetProviders,
@@ -527,7 +538,7 @@ public enum MenuBarFormatter {
 
     for key in targetProviders {
       guard let card = snapshot.cards[key] else { continue }
-      let pctText = card.quotaWindows?.first.map {
+      let pctText = card.livePrimary().map {
         formatPctText(
           remainingPct: $0.remainingPct,
           quotaMode: quotaDisplayMode,
@@ -585,7 +596,7 @@ public enum MenuBarFormatter {
     case .quotaPct:
       var parts: [String] = []
       for key in targetProviders {
-        guard let rem = snapshot.cards[key]?.quotaWindows?.first?.remainingPct else { continue }
+        guard let rem = snapshot.cards[key]?.livePrimary()?.remainingPct else { continue }
         let pctStr = formatPctText(
           remainingPct: rem,
           quotaMode: quotaDisplayMode,

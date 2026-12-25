@@ -11,6 +11,7 @@ import { forEachFileLine } from './zstd.mjs';
 import {
   buildLanguageServerEndpoints,
   inspectAntigravityLanguageServers,
+  readActiveAntigravityEmail,
 } from './adapters/antigravity.mjs';
 import { readDaemonToken } from './auth.mjs';
 import {
@@ -644,7 +645,7 @@ export async function fetchAntigravityQuota(
           const us = uJson?.userStatus;
           if (!us) continue;
 
-          const accountEmail = us.email || null;
+          const accountEmail = typeof us.email === 'string' ? us.email.trim() || null : null;
           const planTitle = us.userTier?.name || us.planStatus?.planInfo?.planName || null;
 
           let quotaWindows = [];
@@ -814,11 +815,22 @@ export async function fetchAntigravityQuota(
       await probeServer(srv);
     }
 
-    const accounts = Array.from(byAccountKey.values()).map(({ _mtimeMs, ...rest }) => rest);
+    // Only use the active email to rank verified RPC identities, never to label an anonymous process.
+    const activeEmail = readActiveAntigravityEmail()?.toLowerCase();
+    const candidates = [...byAccountKey.values()].sort((a, b) =>
+      Number(b.id === activeEmail) - Number(a.id === activeEmail) ||
+      Number(Boolean(b.accountEmail)) - Number(Boolean(a.accountEmail)) ||
+      Number(b.quotaWindows.length > 0) - Number(a.quotaWindows.length > 0) ||
+      b._mtimeMs - a._mtimeMs || a.id.localeCompare(b.id)
+    );
+    const identified = candidates.filter((a) => a.accountEmail);
+    const accounts = (identified.length ? identified : candidates.slice(0, 1))
+      .map(({ _mtimeMs, ...rest }) => rest);
     if (accounts.length > 0) {
       const primary = accounts[0];
       return {
         accountEmail: primary.accountEmail,
+        fetchedAtMs: primary.fetchedAtMs,
         planTitle: primary.planTitle,
         quotaWindows: primary.quotaWindows,
         resetCreditsText: primary.resetCreditsText,
@@ -2383,7 +2395,7 @@ export async function fetchClaudeQuota(
     const cachedEntry = claudeFetchCacheMap.get(cacheIdentityKey);
     if (cachedEntry && cachedEntry.rateLimitUntilMs > nowMs) {
       if (cachedEntry.snapshot) {
-        return { ...cachedEntry.snapshot, _errorKind: 'rate_limit' };
+        return { ...cachedEntry.snapshot, stale: true, fetchedAtMs: cachedEntry.atMs, _errorKind: 'rate_limit' };
       }
       return {
         accountEmail: null,
@@ -2825,7 +2837,7 @@ export function assembleAllQuotas(raw, enabledTools = null) {
   const devin = raw?.devin || emptySnap;
 
   const overviewWindows = [];
-  if (isEnabled('codex') && codex.quotaWindows.length > 0) {
+  if (isEnabled('codex') && !codex.stale && codex.quotaWindows.length > 0) {
     const cPrimary = codex.quotaWindows[0];
     const cSecondary = codex.quotaWindows[1];
     const { group: _cg, windowKind: _cwk, ...baseCodex } = cPrimary;
@@ -2840,7 +2852,7 @@ export function assembleAllQuotas(raw, enabledTools = null) {
           : null,
     });
   }
-  if (isEnabled('claude') && claude.quotaWindows.length > 0) {
+  if (isEnabled('claude') && !claude.stale && claude.quotaWindows.length > 0) {
     const clPrimary = claude.quotaWindows.find((w) => w.id === 'claude-5h') || claude.quotaWindows[0];
     const clSecondary = claude.quotaWindows.find((w) => w.id === 'claude-weekly' && w.id !== clPrimary.id);
     const { group: _clg, windowKind: _clwk, ...baseClaude } = clPrimary;
@@ -2854,7 +2866,7 @@ export function assembleAllQuotas(raw, enabledTools = null) {
       subtitle: clSub || null,
     });
   }
-  if (isEnabled('cursor') && cursor.quotaWindows.length > 0) {
+  if (isEnabled('cursor') && !cursor.stale && cursor.quotaWindows.length > 0) {
     const curWin = cursor.quotaWindows[0];
     const extraSubs = cursor.quotaWindows
       .slice(1)
@@ -2868,7 +2880,7 @@ export function assembleAllQuotas(raw, enabledTools = null) {
       subtitle: curSub || null,
     });
   }
-  if (isEnabled('devin') && devin.quotaWindows.length > 0) {
+  if (isEnabled('devin') && !devin.stale && devin.quotaWindows.length > 0) {
     const dDaily = devin.quotaWindows.find((w) => w.id === 'devin-daily') || devin.quotaWindows[0];
     const dWeekly = devin.quotaWindows.find((w) => w.id === 'devin-weekly' && w.id !== dDaily.id);
     const { group: _dg, windowKind: _dwk, ...baseDevin } = dDaily;
@@ -2882,9 +2894,9 @@ export function assembleAllQuotas(raw, enabledTools = null) {
       subtitle: dSub || null,
     });
   }
-  if (isEnabled('antigravity')) {
+  if (isEnabled('antigravity') && !antigravity.stale) {
     const agAccounts = Array.isArray(antigravity.accounts) && antigravity.accounts.length > 0
-      ? antigravity.accounts.filter((a) => Array.isArray(a.quotaWindows) && a.quotaWindows.length > 0)
+      ? antigravity.accounts.filter((a) => !a.stale && Array.isArray(a.quotaWindows) && a.quotaWindows.length > 0)
       : [];
     if (agAccounts.length > 1) {
       agAccounts.slice(0, 4).forEach((acc, idx) => {
@@ -2941,7 +2953,7 @@ export function assembleAllQuotas(raw, enabledTools = null) {
   ]) {
     if (!isEnabled(toolKey)) continue;
     const extraAccs = Array.isArray(snap.accounts)
-      ? snap.accounts.filter((a, idx) => idx > 0 && Array.isArray(a.quotaWindows) && a.quotaWindows.length > 0)
+      ? snap.accounts.filter((a, idx) => idx > 0 && !a.stale && Array.isArray(a.quotaWindows) && a.quotaWindows.length > 0)
       : [];
     extraAccs.slice(0, 3).forEach((acc, idx) => {
       const w = acc.quotaWindows[0];
@@ -2963,8 +2975,10 @@ export function assembleAllQuotas(raw, enabledTools = null) {
     isEnabled('codebuddy') ? codebuddy : null,
     isEnabled('devin') ? devin : null,
   ].reduce((sum, q) => {
-    if (!q) return sum;
-    if (Array.isArray(q.accounts) && q.accounts.length > 0) return sum + q.accounts.length;
+    if (!q || q.stale) return sum;
+    if (Array.isArray(q.accounts) && q.accounts.length > 0) {
+      return sum + q.accounts.filter((a) => !a.stale && a.isActive !== false && (q !== antigravity || a.accountEmail)).length;
+    }
     return sum + (q.accountEmail ? 1 : 0);
   }, 0);
 
@@ -2972,13 +2986,14 @@ export function assembleAllQuotas(raw, enabledTools = null) {
     accountEmail: activeAccounts > 0 ? `${activeAccounts} 个已登录账号` : null,
     planTitle: '多客户端额度总览',
     quotaWindows: overviewWindows,
-    resetCreditsText: isEnabled('codex') ? codex.resetCreditsText : null,
+    resetCreditsText: isEnabled('codex') && !codex.stale ? codex.resetCreditsText : null,
   };
 
   return { all, codex, claude, antigravity, cursor, codebuddy, devin };
 }
 
 function reconcileWithStaleGrace(toolKey, fresh, nowMs, cookieKey = '') {
+  if (fresh?.stale) return fresh;
   if (fresh?.quotaWindows?.length > 0) {
     lastGoodByTool[toolKey] = { snapshot: fresh, atMs: nowMs, cookieKey };
     return fresh;
@@ -2997,10 +3012,13 @@ function reconcileWithStaleGrace(toolKey, fresh, nowMs, cookieKey = '') {
       !prev.snapshot.accountEmail ||
       fresh.accountEmail.toLowerCase() === prev.snapshot.accountEmail.toLowerCase())
   ) {
-    if (toolKey === 'cursor') {
-      return { ...prev.snapshot, quotaHint: '显示上次成功查询的 Cursor 额度', stale: true };
-    }
-    return prev.snapshot;
+    return {
+      ...prev.snapshot,
+      stale: true,
+      fetchedAtMs: prev.atMs,
+      quotaHint: toolKey === 'cursor' ? '显示上次成功查询的 Cursor 额度' : fresh.quotaHint,
+      accounts: prev.snapshot.accounts?.map((a) => ({ ...a, stale: true, isActive: false })),
+    };
   }
   if ((toolKey === 'cursor' || toolKey === 'claude') && prev?.cookieKey === cookieKey && fresh?._errorKind === 'unauthorized') {
     lastGoodByTool[toolKey] = null;
@@ -3117,7 +3135,7 @@ export async function getAllQuotas(
       quotaHint: primarySnap.quotaHint || null,
       isActive: true,
       stale: Boolean(primarySnap.stale),
-      fetchedAtMs: nowMs,
+      fetchedAtMs: primarySnap.fetchedAtMs ?? nowMs,
       source: 'primary',
     };
     const seen = new Set([baseAcc.id]);
