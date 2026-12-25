@@ -699,7 +699,7 @@ async function cmdCost(flags, jsonMode = false) {
         claudeProxyUrl: localCfg.claudeProxyUrl,
         claudeQuotaEnabled: localCfg.claudeQuotaEnabled === true,
       }).catch(() => null);
-      usage = store.getUsageSummary({ days, tool, quotasByTool });
+      usage = store.getUsageSummary({ days, tool, quotasByTool, enabledTools: localCfg.tools });
     } finally {
       store.close();
     }
@@ -903,7 +903,7 @@ async function cmdStatusline(flags, jsonMode = false) {
     return f ? f.slice(prefix.length).trim() : '';
   };
   const format = getVal('--format=') || null;
-  const tool = getVal('--tool=') || null;
+  const requestedTool = getVal('--tool=');
   const force = flags.includes('--force');
 
   if (flags.includes('--mcp')) {
@@ -941,6 +941,7 @@ async function cmdStatusline(flags, jsonMode = false) {
 
   const { readStdinJson, readStatuslineFastOffline, renderStatusline } = await import('../src/statusline.mjs');
   const stdinData = await readStdinJson();
+  const tool = requestedTool === 'all' ? null : requestedTool || (stdinData ? 'claude' : null);
   let usage = null;
   let latestTurn = null;
   try {
@@ -959,6 +960,7 @@ async function cmdStatusline(flags, jsonMode = false) {
   if (!usage) {
     try {
       const qs = new URLSearchParams({ days: '1', quotas: '0' });
+      if (tool) qs.set('tool', tool);
       const [usageRes, stateRes] = await Promise.all([
         fetch(`http://127.0.0.1:${PORT}/v1/usage?${qs.toString()}`, {
           signal: AbortSignal.timeout(1500),
@@ -972,7 +974,7 @@ async function cmdStatusline(flags, jsonMode = false) {
       if (usageRes.ok) usage = await usageRes.json();
       if (stateRes?.ok) {
         const st = await stateRes.json();
-        latestTurn = Array.isArray(st?.recent)
+        latestTurn = tool ? st?.byTool?.[tool] ?? null : Array.isArray(st?.recent)
           ? st.recent[0] || null
           : Array.isArray(st?.turns)
             ? st.turns[0] || null
@@ -982,7 +984,7 @@ async function cmdStatusline(flags, jsonMode = false) {
   }
   if (!usage) {
     ensureSqliteRuntime();
-    const fastOffline = await readStatuslineFastOffline();
+    const fastOffline = await readStatuslineFastOffline(undefined, { tool });
     if (fastOffline?.usage) {
       usage = fastOffline.usage;
       latestTurn = fastOffline.latestTurn ?? null;
@@ -990,8 +992,8 @@ async function cmdStatusline(flags, jsonMode = false) {
       const { TurnStore } = await import('../src/store.mjs');
       const store = new TurnStore(undefined, { allowIngestReset: false });
       try {
-        usage = store.getUsageSummary({ days: 1 });
-        latestTurn = store.getRecentTurns(1)?.[0] || null;
+        usage = store.getUsageSummary({ days: 1, tool });
+        latestTurn = tool ? store.getLatestByTool()[tool] ?? null : store.getRecentTurns(1)?.[0] ?? null;
       } finally {
         store.close();
       }
@@ -1241,6 +1243,7 @@ async function cmdExport(flags, jsonMode = false) {
     try {
       const rows = store.getExportRows({
         granularity,
+        enabledTools: readLocalPublicConfig().tools,
         days: days === 'all' || days === '0' ? 0 : Number(days) || 30,
         tool: tool || null,
       });

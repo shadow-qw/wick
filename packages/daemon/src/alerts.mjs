@@ -239,10 +239,12 @@ export function createAlertDispatcher({
         if (enabledTools && enabledTools[toolKey] === false) continue;
         const accounts = Array.isArray(snap.accounts) && snap.accounts.length > 0 ? snap.accounts : [snap];
         for (const acc of accounts) {
-          if (!acc || acc.stale) continue;
+          if (!acc || acc.stale || acc.isActive === false) continue;
+          if (toolKey === 'antigravity' && !acc.accountEmail && acc.id?.startsWith('pid:')) continue;
           const accTag = acc.accountEmail || acc.id || 'default';
           const label = acc.label || acc.accountEmail || toolLabels[toolKey] || toolKey;
           for (const win of acc.quotaWindows || []) {
+            if (Number.isFinite(win?.resetAtMs) && win.resetAtMs <= nowMs) continue;
             if (typeof win?.remainingPct !== 'number' || !Number.isFinite(win.remainingPct)) continue;
             quotaEntries.push({
               windowKey: `${toolKey}:${accTag}:${win.id}`,
@@ -407,7 +409,7 @@ export function createAlertDispatcher({
             type: 'budget_critical',
             dedupeKey: dk,
             title: `${titlePrefix} 预算即将耗尽`,
-            body: `已用 $${status.usedUsd.toFixed(2)} / $${status.limitUsd.toFixed(2)}（${Math.round(pct)}%）`,
+            body: `${status.unpricedTurnCount ? '已知费用至少' : '已用'} $${status.usedUsd.toFixed(2)} / $${status.limitUsd.toFixed(2)}（${Math.round(pct)}%）`,
             timestampMs: nowMs,
           });
         }
@@ -420,7 +422,7 @@ export function createAlertDispatcher({
             type: 'budget_warning',
             dedupeKey: dk,
             title: `${titlePrefix} 预算预警`,
-            body: `已用 $${status.usedUsd.toFixed(2)} / $${status.limitUsd.toFixed(2)}（${Math.round(pct)}%）`,
+            body: `${status.unpricedTurnCount ? '已知费用至少' : '已用'} $${status.usedUsd.toFixed(2)} / $${status.limitUsd.toFixed(2)}（${Math.round(pct)}%）`,
             timestampMs: nowMs,
           });
         }
@@ -429,13 +431,13 @@ export function createAlertDispatcher({
 
     if (costBudgets) {
       checkBudget('global:daily', '今日总', costBudgets.daily);
-      checkBudget('global:weekly', '本周总', costBudgets.weekly);
+      checkBudget('global:weekly', '近 7 日总', costBudgets.weekly);
       checkBudget('global:monthly', '本月总', costBudgets.monthly);
       if (costBudgets.byTool && typeof costBudgets.byTool === 'object') {
         for (const [tKey, tb] of Object.entries(costBudgets.byTool)) {
           const tName = toolLabels[tKey] || tKey;
           checkBudget(`tool:${tKey}:daily`, `${tName} 今日`, tb?.daily);
-          checkBudget(`tool:${tKey}:weekly`, `${tName} 本周`, tb?.weekly);
+          checkBudget(`tool:${tKey}:weekly`, `${tName} 近 7 日`, tb?.weekly);
           checkBudget(`tool:${tKey}:monthly`, `${tName} 本月`, tb?.monthly);
         }
       }

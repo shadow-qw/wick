@@ -488,7 +488,7 @@ private struct CostHistoryDetailFlyoutView: View {
             .monospacedDigit()
             .foregroundColor(.secondary)
         }
-        Text(card.footnote ?? "根据 Token 用量估算 · 不是订阅账单")
+        Text(vm.privacyMode ? "已隐藏金额和 Token" : card.footnote ?? "按 API 价格估算")
           .font(.system(size: 10))
           .foregroundColor(Color(nsColor: .tertiaryLabelColor))
       }
@@ -504,7 +504,7 @@ private struct CostHistoryDetailFlyoutView: View {
             ForEach(sec.items.prefix(5)) { item in
               VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
-                  Text(item.name)
+                  Text(PrivacyRedactor.redactText(item.name, enabled: vm.privacyMode))
                     .font(.system(size: 11, weight: .medium))
                     .foregroundColor(.secondary)
                     .lineLimit(1)

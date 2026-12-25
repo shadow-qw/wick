@@ -83,6 +83,9 @@ test('readStatuslineFastOffline reads daily_rollup and latest turn without insta
     assert.equal(offline.latestTurn?.model, 'gpt-5');
     assert.equal(offline.latestTurn?.tps, 50);
 
+    const other = await readStatuslineFastOffline(dbPath, { nowMs, tool: 'claude' });
+    assert.equal(other.latestTurn, null);
+    assert.equal(other.usage.totals.turnCount, 0);
     assert.equal(await readStatuslineFastOffline(join(dir, 'missing.db'), { nowMs }), null);
   } finally {
     rmSync(dir, { recursive: true, force: true });
@@ -154,6 +157,9 @@ test('GET /v1/statusline, toolBudgets config, and live MCP client read-only tool
     assert.equal(slData.usage.totals.turnCount, 1);
     assert.equal(slData.latestTurn?.tool, 'claude');
     assert.equal(slData.latestTurn?.model, 'claude-sonnet-4-6');
+    const empty = await (await fetch(`${base}/v1/statusline?tool=antigravity`, { headers: authHeaders })).json();
+    assert.equal(empty.latestTurn, null);
+    assert.equal(empty.usage.totals.turnCount, 0);
     assert.equal(slData.usage.costBudgets?.byTool?.claude?.daily?.limitUsd, 5);
     assert.equal(slData.usage.costBudgets?.byTool?.claude?.monthly?.limitUsd, 80);
 

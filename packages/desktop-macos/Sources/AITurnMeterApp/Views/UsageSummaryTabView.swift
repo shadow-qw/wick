@@ -83,6 +83,7 @@ struct UsageSummaryTabView: View {
         } else {
           Button {
             vm.fetchUsageSummary(forceRefresh: true)
+            vm.fetchHeatmapIfNeeded(force: true)
             if vm.usageGroupMode == "daily" {
               vm.fetchReceipt()
             }
@@ -96,7 +97,11 @@ struct UsageSummaryTabView: View {
           .accessibilityLabel("刷新用量统计")
         }
 
-        if vm.usageData?.quotaPartial == true {
+        if vm.usageRefreshFailed {
+          Label("刷新失败", systemImage: "exclamationmark.triangle")
+            .font(.caption).foregroundColor(WickPalette.warning)
+            .help(vm.matchedUsageData == nil ? "请重试" : "保留上次成功获取的统计数据")
+        } else if vm.matchedUsageData?.quotaPartial == true {
           HStack(spacing: 3) {
             Circle()
               .fill(Color.orange)
@@ -108,7 +113,7 @@ struct UsageSummaryTabView: View {
           .help("部分提供商配额尚未返回，显示的是最近可用数据")
         }
 
-        Menu("导出") {
+        Menu(vm.privacyMode ? "脱敏导出" : "导出") {
           Button("按日汇总 (CSV)") { vm.exportData(granularity: "daily", format: "csv") }
           Button("按日汇总 (JSON)") { vm.exportData(granularity: "daily", format: "json") }
           Divider()
@@ -119,11 +124,12 @@ struct UsageSummaryTabView: View {
           Button("按轮次明细 (JSON)") { vm.exportData(granularity: "turns", format: "json") }
         }
         .controlSize(.mini)
-        .disabled(!vm.daemonOnline && !vm.canExportUsageCsv)
+        .disabled(!vm.daemonOnline || !vm.canExportUsageCsv)
+        .help(vm.privacyMode ? "仅导出时间、工具、匿名会话编号与次数等非敏感字段" : "导出当前统计范围")
       }
 
       UsageHeatmapView(
-        points: vm.heatmapDaily,
+        points: vm.heatmapTool == vm.usageToolFilter ? vm.heatmapDaily : [],
         privacyMode: vm.privacyMode,
         selectedDate: selectedDrilldownDate,
         onSelectDate: { dateKey in
@@ -135,7 +141,7 @@ struct UsageSummaryTabView: View {
         drilldownBar(for: selDate)
       }
 
-      if let data = vm.usageData {
+      if let data = vm.matchedUsageData {
         ScrollView {
           VStack(alignment: .leading, spacing: 14) {
             // Hero Spend & Token Mix Card
@@ -164,9 +170,23 @@ struct UsageSummaryTabView: View {
                 HStack(spacing: 0) {
                   summaryCol(title: "总 Token", value: PrivacyRedactor.redactTokens(MeterFormat.tokens(data.totals.totalTokens), enabled: vm.privacyMode))
                   summaryCol(title: "输入", value: PrivacyRedactor.redactTokens(MeterFormat.tokens(data.totals.totalInputTokens), enabled: vm.privacyMode))
-                  summaryCol(title: "缓存率", value: MeterFormat.pct(data.totals.cacheRatePct))
+                  summaryCol(title: "输入缓存命中率", value: MeterFormat.pct(data.totals.cacheRatePct))
                   summaryCol(title: "输出", value: PrivacyRedactor.redactTokens(MeterFormat.tokens(data.totals.outputTokens), enabled: vm.privacyMode))
                   summaryCol(title: "今日", value: PrivacyRedactor.redactCost(MeterFormat.usd(data.today.estimatedCostUsd), enabled: vm.privacyMode))
+                }
+
+                HStack(spacing: 0) {
+                  summaryCol(title: "对话轮次", value: String(data.totals.turnCount))
+                  summaryCol(title: "模型调用", value: String(data.totals.callCount))
+                  summaryCol(title: "非缓存输入", value: PrivacyRedactor.redactTokens(MeterFormat.tokens(data.totals.uncachedInputTokens), enabled: vm.privacyMode))
+                  summaryCol(title: "缓存读取量", value: PrivacyRedactor.redactTokens(MeterFormat.tokens(data.totals.cacheReadTokens), enabled: vm.privacyMode))
+                  summaryCol(title: "完整计价率", value: MeterFormat.pct(data.totals.fullyPricedPct))
+                    .help("所有调用均已计价的轮次占比")
+                }
+                if data.totals.unpricedTurnCount > 0 {
+                  Text("有 \(data.totals.unpricedTurnCount) 轮未计价或仅部分计价。费用仅含已知部分，可在设置中查看缺价模型。")
+                    .font(.system(size: 11))
+                    .foregroundColor(WickPalette.warning)
                 }
 
                 if data.totals.thinkingTokens > 0 {
@@ -182,7 +202,9 @@ struct UsageSummaryTabView: View {
 
             if vm.usageAnalytics != nil || data.roi != nil {
               UsageAnalyticsSectionView(
-                analytics: vm.usageAnalytics,
+                analytics: vm.usageAnalytics.flatMap {
+                  $0.days == data.days && ($0.tool ?? "all") == (data.tool ?? "all") ? $0 : nil
+                },
                 roi: data.roi,
                 privacyMode: vm.privacyMode
               )
@@ -530,7 +552,7 @@ struct UsageSummaryTabView: View {
         }
       } else {
         Spacer()
-        Text(vm.usageLoading ? "正在加载…" : "暂无统计数据")
+        Text(vm.usageLoading ? "正在加载…" : vm.usageRefreshFailed ? "未能获取用量，请点击刷新重试" : "暂无统计数据")
           .font(.system(size: 12.5))
           .foregroundColor(.secondary)
         Spacer()
@@ -546,8 +568,9 @@ struct UsageSummaryTabView: View {
 
   @ViewBuilder
   private func drilldownBar(for selDate: String) -> some View {
-    let pt = vm.heatmapDaily.first(where: { $0.date == selDate })
-      ?? vm.usageData?.daily.first(where: { $0.date == selDate })
+    let points = vm.heatmapTool == vm.usageToolFilter ? vm.heatmapDaily : []
+    let pt = points.first(where: { $0.date == selDate })
+      ?? vm.matchedUsageData?.daily.first(where: { $0.date == selDate })
     let statsText: String = {
       guard let pt else { return "暂无统计记录" }
       let costStr = PrivacyRedactor.redactCost(MeterFormat.usd(pt.estimatedCostUsd), enabled: vm.privacyMode)

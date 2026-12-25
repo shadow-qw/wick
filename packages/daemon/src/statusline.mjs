@@ -85,17 +85,15 @@ export function renderStatusline({
   const outTokens = totals?.outputTokens ?? 0;
   const inTokens = totals?.totalInputTokens ?? 0;
 
-  const targetCard =
-    (tool && tool !== 'all' ? usage?.cards?.[tool] : null) ||
-    (hasStdin ? usage?.cards?.claude : null) ||
-    usage?.cards?.all ||
-    null;
-
-  const firstWin = Array.isArray(targetCard?.quotaWindows) ? targetCard.quotaWindows[0] : null;
-  const win5h =
-    (Array.isArray(targetCard?.quotaWindows)
-      ? targetCard.quotaWindows.find((w) => w.windowKind === '5h')
-      : null) || firstWin;
+  const scope = tool && tool !== 'all' ? tool : hasStdin ? 'claude' : 'all';
+  if (scope !== 'claude') stdinData = null;
+  if (scope !== 'all' && latestTurn?.tool && latestTurn.tool !== scope) latestTurn = null;
+  const targetCard = usage?.cards?.[scope];
+  const windows = targetCard?.stale ? [] : targetCard?.quotaWindows || [];
+  const valid = (w) => w && (!Number.isFinite(w.resetAtMs) || w.resetAtMs > Date.now());
+  const firstWin = valid(windows[0]) && !targetCard?.primaryExpired ? windows[0] : null;
+  const win5h = windows.find((w) => w.windowKind === '5h' && valid(w)) ||
+    (!firstWin?.windowKind && firstWin?.windowSeconds === 18000 ? firstWin : null);
 
   let quotaPct = firstWin && Number.isFinite(firstWin.remainingPct) ? firstWin.remainingPct : null;
   let quota5hPct = win5h && Number.isFinite(win5h.remainingPct) ? win5h.remainingPct : null;
@@ -171,7 +169,7 @@ export function renderStatusline({
 
 export async function readStatuslineFastOffline(
   dbPath = defaultDbPath(),
-  { nowMs = Date.now() } = {}
+  { nowMs = Date.now(), tool = null } = {}
 ) {
   if (!dbPath || (dbPath !== ':memory:' && !existsSync(dbPath))) return null;
   let db = null;
@@ -181,6 +179,8 @@ export async function readStatuslineFastOffline(
     const unmat = db.prepare(`SELECT 1 FROM turns WHERE local_day = '' LIMIT 1`).get();
     if (unmat) return null;
     const localDay = toLocalDateKey(nowMs);
+    const params = tool && tool !== 'all' ? [tool] : [];
+    const scopeSql = params.length ? ' AND tool = ?' : '';
     const agg = db
       .prepare(
         `SELECT
@@ -193,9 +193,9 @@ export async function readStatuslineFastOffline(
            COALESCE(SUM(tps_output_sum), 0.0) AS tps_output_sum,
            COALESCE(SUM(tps_duration_sec_sum), 0.0) AS tps_duration_sec_sum
          FROM daily_rollup
-         WHERE local_day = ? AND model NOT LIKE 'grok-bot%'`
+         WHERE local_day = ? AND model NOT LIKE 'grok-bot%'${scopeSql}`
       )
-      .get(localDay);
+      .get(localDay, ...params);
 
     const turnCount = Number(agg?.turn_count) || 0;
     const totalInputTokens = Number(agg?.total_input_tokens) || 0;
@@ -210,11 +210,11 @@ export async function readStatuslineFastOffline(
         `SELECT tool, model, tps, total_input_tokens, output_tokens, cache_rate_pct,
                 cached_cost_usd, cached_cost_priced, completed_at_ms
          FROM turns
-         WHERE host != 'cursor-cloud' AND (model IS NULL OR model NOT LIKE 'grok-bot%')
+         WHERE host != 'cursor-cloud' AND (model IS NULL OR model NOT LIKE 'grok-bot%')${scopeSql}
          ORDER BY completed_at_ms DESC
          LIMIT 1`
       )
-      .get();
+      .get(...params);
 
     const latestTurn = latestRow
       ? {

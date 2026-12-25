@@ -258,6 +258,21 @@ public enum PrivacyRedactor {
     return "•••"
   }
 
+  /// Overview titles may contain the local part of an email or a custom account label.
+  public static func quotaTitle(_ title: String, id: String, enabled: Bool) -> String {
+    guard enabled else { return title }
+    let providers = ["antigravity": "Antigravity", "codex": "Codex", "cursor": "Cursor", "claude": "Claude"]
+    for (key, name) in providers {
+      let prefix = key == "antigravity" ? "overview-antigravity-" : "overview-\(key)-acc-"
+      if id.hasPrefix(prefix) {
+        guard let index = Int(id.dropFirst(prefix.count)), index >= 0, index < Int.max else { return name }
+        return "\(name) · 账号 \(index + 1)"
+      }
+    }
+    if title.contains("@") { return "账号额度" }
+    return title
+  }
+
   public static func redactEmail(_ email: String?, enabled: Bool) -> String {
     guard let email = email, !email.isEmpty else { return "" }
     guard enabled else { return email }

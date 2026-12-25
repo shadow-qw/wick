@@ -615,6 +615,10 @@ const activeEmailCache = new Map();
  * @returns {string | null}
  */
 export function readActiveAntigravityEmail(geminiRoot = join(homedir(), '.gemini')) {
+  return activeAntigravityAccount(geminiRoot)?.email ?? null;
+}
+
+function activeAntigravityAccount(geminiRoot) {
   if (!geminiRoot) return null;
   const fp = join(geminiRoot, 'antigravity', 'active_account.json');
   if (!existsSync(fp)) {
@@ -624,12 +628,13 @@ export function readActiveAntigravityEmail(geminiRoot = join(homedir(), '.gemini
   try {
     const st = statSync(fp);
     const cached = activeEmailCache.get(fp);
-    if (cached && cached.mtimeMs === st.mtimeMs) return cached.email;
+    if (cached && cached.mtimeMs === st.mtimeMs) return cached;
     const raw = JSON.parse(readFileSync(fp, 'utf8'));
     const email = typeof raw?.email === 'string' && raw.email.trim() ? raw.email.trim() : null;
     if (activeEmailCache.size >= 32) activeEmailCache.clear();
-    activeEmailCache.set(fp, { mtimeMs: st.mtimeMs, email });
-    return email;
+    const account = { mtimeMs: st.mtimeMs, email };
+    activeEmailCache.set(fp, account);
+    return account;
   } catch {
     return null;
   }
@@ -1268,7 +1273,7 @@ export class AntigravityAdapter {
         const convMeta = metaMap.get(sessionId);
         const effectiveHost = convMeta?.isSubagent ? 'antigravity-subagent' : host;
         const flushOpenTurns = effectiveNow - mtimeMs > OPEN_TURN_FLUSH_MS;
-        const activeEmail = readActiveAntigravityEmail(this.geminiRoot);
+        const account = activeAntigravityAccount(this.geminiRoot);
         const { turns: rawTurns, hasOpenTurns } = parseAntigravityTranscriptDetailed(content, {
           sessionId,
           host: effectiveHost,
@@ -1276,8 +1281,12 @@ export class AntigravityAdapter {
           speedIndex,
           flushOpenTurns,
         });
-        const turns = activeEmail
-          ? rawTurns.map((t) => ({ ...t, accountId: t.accountId || activeEmail }))
+        // Only infer ownership for recent turns started after the active account was observed.
+        const turns = account?.email
+          ? rawTurns.map((t) => !t.accountId && t.startedAtMs >= account.mtimeMs &&
+              t.completedAtMs >= effectiveNow - 15 * 60_000 && t.completedAtMs <= effectiveNow
+              ? { ...t, accountId: account.email }
+              : t)
           : rawTurns;
         scanStats.filesParsed += 1;
         scanStats.turnsParsed += turns.length;

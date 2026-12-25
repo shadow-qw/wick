@@ -10,10 +10,11 @@ struct QuotaBurndownView: View {
   @State private var selectedAccount: String = ""
   @State private var history: QuotaHistoryResponse? = nil
   @State private var loading: Bool = false
+  @State private var requestID = UUID()
 
   private var accountOptions: [String] {
     var set = Set<String>()
-    for acc in accounts ?? [] {
+    for acc in accounts ?? [] where tool != "antigravity" || acc.accountEmail != nil {
       let key = (acc.accountEmail ?? acc.id).lowercased()
       if !key.isEmpty { set.insert(key) }
     }
@@ -85,7 +86,7 @@ struct QuotaBurndownView: View {
             Text("历史重置周期")
               .font(.caption.weight(.medium))
               .foregroundColor(.secondary)
-            ForEach(cycles.prefix(5)) { cycle in
+            ForEach(cycles.filter { selectedAccount.isEmpty || $0.accountKey.lowercased() == selectedAccount.lowercased() }.prefix(5)) { cycle in
               HStack(spacing: 8) {
                 Text(cycle.windowTitle)
                   .font(.caption)
@@ -115,13 +116,17 @@ struct QuotaBurndownView: View {
 
   private func reloadHistory() {
     loading = true
+    let id = UUID()
+    requestID = id
+    history = nil
     let currentTool = tool
     let currentHours = hours
     Task {
       let res = await viewModel.fetchQuotaHistory(tool: currentTool, hours: currentHours)
       await MainActor.run {
-        if self.tool == currentTool && self.hours == currentHours {
+        if self.requestID == id && self.tool == currentTool && self.hours == currentHours {
           self.history = res
+          if !self.accountOptions.contains(self.selectedAccount) { self.selectedAccount = "" }
           self.loading = false
         }
       }

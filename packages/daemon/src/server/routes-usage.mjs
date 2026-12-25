@@ -1,3 +1,4 @@
+import { staleQuotaFallback } from './metrics.mjs';
 import { processCursorHookPayload } from '../adapters/cursor.mjs';
 import { CURSOR_EVENTS } from '../installer.mjs';
 import { getAllQuotas } from '../quota.mjs';
@@ -130,7 +131,7 @@ export function handleUsageRequest(req, res, url, ctx) {
     const rawDays = url.searchParams.get('days');
     const days = rawDays === 'all' || rawDays === '0' ? 0 : Number(rawDays) || 7;
     const tool = normalizeToolParam(url.searchParams.get('tool'));
-    const data = store.getAnalytics({ days, tool, nowMs: nowFn() });
+    const data = store.getAnalytics({ days, tool, enabledTools: config.tools, nowMs: nowFn() });
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(JSON.stringify(data));
     return true;
@@ -144,7 +145,22 @@ export function handleUsageRequest(req, res, url, ctx) {
     const days = rawDays === 'all' || rawDays === '0' ? 0 : Number(rawDays) || 30;
     const tool = normalizeToolParam(url.searchParams.get('tool'));
     const limit = Number(url.searchParams.get('limit')) || 10000;
-    const rows = store.getExportRows({ granularity, days, tool, limit, nowMs: nowFn() });
+    let rows = store.getExportRows({ granularity, days, tool, limit, enabledTools: config.tools, nowMs: nowFn() });
+    if (url.searchParams.get('privacy') === '1') {
+      res.setHeader('X-Wick-Redacted', '1');
+      // Explicit allowlist: newly added export columns stay private by default.
+      const visible = new Set(['date', 'localDay', 'tool', 'turnCount', 'callCount', 'unpricedTurnCount']);
+      const aliases = new Map();
+      rows = rows.map(row => {
+        const result = Object.fromEntries(Object.entries(row).filter(([key]) => visible.has(key)));
+        if (row.sessionId) {
+          const key = JSON.stringify([row.tool, row.sessionId]);
+          if (!aliases.has(key)) aliases.set(key, 'session-' + (aliases.size + 1));
+          result.sessionId = aliases.get(key);
+        }
+        return result;
+      });
+    }
     if (format === 'json') {
       res.writeHead(200, {
         'Content-Type': 'application/json; charset=utf-8',
@@ -193,7 +209,7 @@ export function handleUsageRequest(req, res, url, ctx) {
       sessionTitles: getSessionTitles(false),
     });
     const stateSnap = store.getState(1, config.tools);
-    const latestTurn = stateSnap?.recent?.[0] || null;
+    const latestTurn = tool ? stateSnap?.byTool?.[tool] ?? null : stateSnap?.recent?.[0] ?? null;
     const costBudgets = computeCostBudgets(nowMs);
     res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
     res.end(
@@ -255,15 +271,18 @@ export function handleUsageRequest(req, res, url, ctx) {
               : Promise.resolve(null),
           ])
         : [null, null];
-      const rawQuotas = quotasByTool?.value ?? quotasByTool;
-      const reconciledQuotas = rawQuotas ? reconcileAndRecordQuotas(rawQuotas, nowMs, { persist: forceRefresh }) : null;
+      // A timeout wrapper is not a quota snapshot and must never replace the last good poll.
+      const rawQuotas = quotasByTool?.value;
+      const reconciledQuotas = rawQuotas
+        ? reconcileAndRecordQuotas(rawQuotas, nowMs, { persist: forceRefresh })
+        : quotasByTool ? staleQuotaFallback(getLastReconciledQuotas(), config.tools, nowMs) : null;
       const usageSummary = store.getUsageSummary({
         days,
         tool,
         nowMs,
         quotasByTool: reconciledQuotas,
         enabledTools: config.tools,
-        externalData: externalData?.value ?? externalData,
+        externalData: externalData?.value ?? null,
         sessionTitles,
       });
       const costBudgets = computeCostBudgets(nowMs);
@@ -317,6 +336,7 @@ export function handleUsageRequest(req, res, url, ctx) {
       const metric = url.searchParams.get('metric') === 'tokens' ? 'tokens' : 'cost';
       const rateRaw = Number(url.searchParams.get('rate'));
       const usdToCny = Number.isFinite(rateRaw) && rateRaw > 0 ? rateRaw : 7;
+      const privacy = url.searchParams.get('privacy') === '1';
       const hideProjects = url.searchParams.get('hideProjects') === '1' || url.searchParams.get('hideProjects') === 'true';
       const punchlineIndex = Number(url.searchParams.get('punchline')) || 0;
 
@@ -330,9 +350,15 @@ export function handleUsageRequest(req, res, url, ctx) {
       const receiptRoi = computeReceiptRoi(baseReceipt);
       const receipt = receiptRoi ? { ...baseReceipt, roi: receiptRoi } : baseReceipt;
 
+      if (privacy && !['ascii', 'text', 'svg'].includes(format)) {
+        res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify({ error: 'Private receipts require ascii, text or svg format' }));
+        return true;
+      }
+      if (privacy) res.setHeader('X-Wick-Redacted', '1');
       if (format === 'ascii' || format === 'text') {
         res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
-        res.end(renderReceiptAscii(receipt, { currency, usdToCny, hideProjects, punchlineIndex, metric }));
+        res.end(renderReceiptAscii(receipt, { currency, usdToCny, hideProjects, privacy, punchlineIndex, metric }));
         return true;
       }
       if (format === 'svg') {
@@ -341,7 +367,7 @@ export function handleUsageRequest(req, res, url, ctx) {
           'Content-Security-Policy': 'sandbox',
           'X-Content-Type-Options': 'nosniff',
         });
-        res.end(renderReceiptSvg(receipt, { theme, currency, usdToCny, hideProjects, punchlineIndex, metric }));
+        res.end(renderReceiptSvg(receipt, { theme, currency, usdToCny, hideProjects, privacy, punchlineIndex, metric }));
         return true;
       }
       res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });

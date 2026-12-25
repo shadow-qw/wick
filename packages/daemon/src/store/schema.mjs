@@ -270,6 +270,11 @@ export function initStoreSchema(db, dbPath = ':memory:') {
     );
   `);
 
+  // Discard only anonymous process snapshots. Keep named accounts and historical usage.
+  db.exec(`DELETE FROM account_quotas WHERE tool = 'antigravity'
+    AND COALESCE(TRIM(account_email), '') = ''
+    AND (account_key GLOB 'pid:[0-9]*' OR account_key LIKE 'root:%' OR account_key = 'default')`);
+
   db.exec('DROP TABLE IF EXISTS fingerprint_baselines;');
 
   const verRow = db.prepare('PRAGMA user_version').get();
@@ -401,6 +406,8 @@ export function initStoreSchema(db, dbPath = ':memory:') {
     CREATE INDEX IF NOT EXISTS idx_turns_unpriced
       ON turns(tool, model)
       WHERE cached_cost_priced = 0;
+    CREATE INDEX IF NOT EXISTS idx_turns_partial_pricing
+      ON turns(cached_cost_partial) WHERE cached_cost_partial = 1;
     CREATE INDEX IF NOT EXISTS idx_turns_completed_uid
       ON turns(completed_at_ms DESC, turn_uid DESC);
 

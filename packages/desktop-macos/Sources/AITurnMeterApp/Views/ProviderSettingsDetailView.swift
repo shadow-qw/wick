@@ -340,6 +340,9 @@ struct ProviderSettingsDetailView: View {
             .padding(.horizontal, 2)
 
           SettingsGroupCard {
+            if key == "antigravity", card?.stale == true, let time = card?.quotaFetchedAtMs {
+              settingsKVRow(title: "上次成功查询", value: MeterFormat.timeText(time))
+            }
             if !windows.isEmpty {
               ForEach(Array(windows.enumerated()), id: \.element.id) { idx, win in
                 if idx > 0 {
@@ -681,7 +684,7 @@ private struct ProviderMultiAccountSection: View {
                 Text(title)
                   .font(.system(size: 12, weight: .medium))
                 if let plan = row.planTitle {
-                  Text("\(plan) · 已缓存")
+                  Text("\(plan) · 上次查询 \(MeterFormat.timeText(row.lastSeenAtMs))")
                     .font(.system(size: 10.5))
                     .foregroundColor(.secondary)
                 }

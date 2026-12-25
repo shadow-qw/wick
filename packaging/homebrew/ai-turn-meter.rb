@@ -1,8 +1,8 @@
 class AiTurnMeter < Formula
   desc "Wick — Unified local daemon, menu bar & MCP meter for Antigravity, Codex, Claude, Cursor, CodeBuddy, Devin, OpenCode, Gemini CLI, and Cline"
   homepage "https://github.com/shadow-qw/wick"
-  url "https://github.com/shadow-qw/wick/releases/download/v0.3.3/ai-turn-meter-0.3.3.tar.gz"
-  sha256 "be26f485426beeb8fddfeb3129aa58769151048a843f8abf8fe1c754339e3b58"
+  url "https://github.com/shadow-qw/wick/releases/download/v0.3.6/ai-turn-meter-0.3.6.tar.gz"
+  sha256 "ee7e8eba69871b1e814239cdb0929bd3662572a776ed663c8a693318ffcc6a82"
 
   depends_on :macos
   depends_on "node"

@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createAlertDispatcher, formatWebhookPayload, isWithinQuietHours } from '../packages/daemon/src/alerts.mjs';
 import { assembleAllQuotas, fetchAntigravityQuota } from '../packages/daemon/src/quota.mjs';
+import { reconcileAndRecordQuotas } from '../packages/daemon/src/server/metrics.mjs';
 import { createMeterServer } from '../packages/daemon/src/server.mjs';
 import { TurnStore } from '../packages/daemon/src/store.mjs';
 
@@ -101,6 +102,9 @@ test('getSessionTurns detects 5m cache TTL drops and getAnalytics aggregates act
     assert.equal(analytics.activeDays, 1);
     assert.equal(analytics.activeMinutes, 12); // 10:00 -> 10:12 merged since gap is 10m <= 15m
     assert.equal(analytics.cacheDiagnostics.ttlDropCount, 1);
+    assert.equal(analytics.cacheDiagnostics.uncachedAfterDropTokens, 8000);
+    assert.deepEqual(analytics.cacheDiagnostics.longGap, { turns: 1, ratePct: 10 });
+    assert.deepEqual(analytics.cacheDiagnostics.shortGap, { turns: 0, ratePct: null });
     assert.equal(analytics.hourly[10].turnCount, 2);
   } finally {
     store.close();
@@ -208,7 +212,7 @@ test('fetchAntigravityQuota probes multiple servers, assembleAllQuotas splits ac
     const s2 = await makeMockLs('personal@example.com', 0.35, 1000);
 
     const agQuota = await fetchAntigravityQuota(Date.now(), {
-      inspectServers: async () => ({ servers: [s1, s2], runningWithoutCsrfToken: false }),
+      inspectServers: async () => ({ servers: [s2, s1], runningWithoutCsrfToken: false }),
     });
     assert.equal(agQuota.accounts.length, 2);
     assert.equal(agQuota.accountEmail, 'work@example.com');
@@ -300,6 +304,25 @@ test('fetchAntigravityQuota probes multiple servers, assembleAllQuotas splits ac
       const receiptAscii = await (await fetch(`${base}/v1/receipt?scope=month&format=ascii`, { headers })).text();
       assert.match(receiptAscii, /订阅回本/);
 
+      for (const format of ['ascii', 'svg']) {
+        for (const metric of ['tokens', 'cost']) {
+          const masked = await fetch(`${base}/v1/receipt?privacy=1&scope=month&groupBy=project&format=${format}&metric=${metric}`, { headers });
+          assert.equal(masked.headers.get('X-Wick-Redacted'), '1');
+          const body = await masked.text();
+          assert.match(body, /PROJECT #1/);
+          assert.match(body, /•••/);
+          assert.doesNotMatch(body, /quoted|订阅回本|110k|100k|\$\d/i);
+        }
+      }
+      const unsupported = await fetch(`${base}/v1/receipt?privacy=1&format=json`, { headers });
+      assert.equal(unsupported.status, 400);
+      for (const format of ['csv', 'json']) {
+        const masked = await fetch(`${base}/v1/export?privacy=1&format=${format}&granularity=turns`, { headers });
+        assert.equal(masked.headers.get('X-Wick-Redacted'), '1');
+        const body = await masked.text();
+        assert.match(body, /session-1/);
+        assert.doesNotMatch(body, /quoted|workspacePath|accountId|tokens|CostUsd|s1|turnUid/i);
+      }
       const csvText = await (await fetch(`${base}/v1/export?format=csv&granularity=turns`, { headers })).text();
       assert.match(csvText, /"\/tmp\/dir, ""quoted"""/);
     } finally {
@@ -307,6 +330,54 @@ test('fetchAntigravityQuota probes multiple servers, assembleAllQuotas splits ac
     }
   } finally {
     for (const s of servers) s.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Antigravity keeps process IDs ephemeral and isolates expired account history', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'atm-ag-history-'));
+  const file = join(dir, 'meter.db');
+  let store = new TurnStore(file);
+  try {
+    const nowMs = Date.now();
+    const win = { id: 'ag-gemini-5h', title: 'Gemini', remainingPct: 97, resetAtMs: nowMs };
+    const historic = { accountEmail: 'a@example.org', quotaWindows: [win] };
+    store.upsertAccountQuota('antigravity', 'pid:123', { quotaWindows: [win] });
+    store.upsertAccountQuota('antigravity', historic.accountEmail, historic, nowMs - 60000);
+    store.upsertAccountQuota('cursor', 'default', { quotaWindows: [win] });
+    store.close();
+    store = new TurnStore(file);
+    assert.equal(store.listAccountQuotas('cursor').length, 1);
+    assert.deepEqual(store.listAccountQuotas('antigravity').map(r => r.accountKey), [historic.accountEmail]);
+    const read = (ag) => reconcileAndRecordQuotas({
+      store, nowMs, config: { tools: {} }, quotas: assembleAllQuotas({ antigravity: ag }),
+    });
+    const offline = read({ quotaWindows: [], accounts: [], quotaHint: 'offline' });
+    assert.equal(offline.antigravity.stale, true);
+    assert.deepEqual(offline.antigravity.quotaWindows, []);
+    assert.deepEqual(offline.antigravity.accounts[0].quotaWindows, []);
+    assert.equal(offline.all.accountEmail, null);
+    assert.deepEqual(offline.all.quotaWindows, []);
+    const card = store.getUsageSummary({ quotasByTool: offline }).cards.antigravity;
+    assert.equal(card.quotaFetchedAtMs, nowMs - 60000);
+    const quotaWindows = [{ ...win, resetAtMs: nowMs + 60000 }];
+    const weekly = { ...win, id: 'ag-gemini-weekly', title: 'Gemini 每周', resetAtMs: nowMs + 86400000 };
+    const mixed = read({ ...historic, stale: true, quotaWindows: [win, weekly] });
+    assert.deepEqual(mixed.antigravity.quotaWindows.map(w => w.id), [weekly.id]);
+    assert.equal(mixed.antigravity.quotaHint, 'Gemini待刷新');
+    assert.equal(mixed.all.quotaWindows.length, 0);
+    const live = read({ quotaWindows, accounts: [{ id: 'pid:987', quotaWindows }] });
+    assert.equal(live.all.quotaWindows.length, 1);
+    assert.equal(live.all.accountEmail, null);
+    assert.equal(store.listAccountQuotas('antigravity').length, 1);
+    const expired = read({ ...historic, stale: true });
+    assert.equal(expired.antigravity.quotaWindows.length, 0);
+    assert.match(expired.antigravity.quotaHint, /待刷新/);
+    read({ ...historic, quotaWindows, stale: true });
+    assert.equal(store.listAccountQuotas('antigravity')[0].lastSeenAtMs, nowMs - 60000);
+    assert.equal(store.db.prepare('SELECT COUNT(*) n FROM quota_snapshots').get().n, 0);
+  } finally {
+    store.close();
     rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -5,7 +5,7 @@ import { getFeedMeta as getFeedPricingMeta } from './pricing-feed.mjs';
 import { normalizeFsPath } from './auth.mjs';
 import { formatCacheRate, formatInlineSummary, formatTps, normalizeTurn, TOOL_LABELS } from './format.mjs';
 import { CARD_TOOL_KEYS } from './tools.mjs';
-import { computeTurnModelBreakdown, defaultCustomPricingPath, estimateTurnCost, loadCustomPricing, PRICING_DATA_VERSION, PRICING_SCHEMA_REV, sanitizeUsageBuckets } from './pricing.mjs';
+import { resolveModelPricing, computeTurnModelBreakdown, defaultCustomPricingPath, estimateTurnCost, loadCustomPricing, PRICING_DATA_VERSION, PRICING_SCHEMA_REV, sanitizeUsageBuckets } from './pricing.mjs';
 import { buildReceiptPunchlines, parseLocalDateRange } from './receipt.mjs';
 import {
   ACTIVE_SESSION_WINDOW_MS,
@@ -656,6 +656,8 @@ export class TurnStore {
     const enrich = opts.enrich !== false;
     const t = normalizeTurn(rawTurn);
     const prev = this.getExistingStmt.get(t.turnUid);
+    // A rescan sees the current login, not the historical owner (including unknown).
+    if (prev && t.tool === 'antigravity') t.accountId = prev.account_id ?? null;
 
     let resolvedExplicitCostUsd = t.explicitCostUsd;
     const matchedCloudUids = [];
@@ -1358,7 +1360,7 @@ export class TurnStore {
   }
 
   /** Cheap budget usage from the trigger-maintained daily_rollup (no full usage scan). */
-  getCostBudgetUsage({ nowMs = Date.now() } = {}) {
+  getCostBudgetUsage({ nowMs = Date.now(), enabledTools = null } = {}) {
     this.ensureRollupsReady();
     const todayKey = toLocalDateKey(nowMs);
     const weekStartKey = toLocalDateKey(shiftLocalDayStartMs(nowMs, -6));
@@ -1367,44 +1369,32 @@ export class TurnStore {
     const minKey = weekStartKey < monthStartKey ? weekStartKey : monthStartKey;
     const rows = this.db
       .prepare(
-        `SELECT local_day, tool, COALESCE(SUM(cost_usd_sum), 0) AS cost
-         FROM daily_rollup WHERE local_day >= ? AND model NOT LIKE 'grok-bot%' GROUP BY local_day, tool`
+        `SELECT local_day, tool, SUM(cost_usd_sum) AS cost, SUM(unpriced_turn_count) AS missing
+         FROM daily_rollup WHERE local_day BETWEEN ? AND ? AND model NOT LIKE 'grok-bot%'
+         GROUP BY local_day, tool`
       )
-      .all(minKey);
-    let todayCostUsd = 0;
-    let trailing7dCostUsd = 0;
-    let monthCostUsd = 0;
+      .all(minKey, todayKey);
+    const blank = () => ({ todayCostUsd: 0, trailing7dCostUsd: 0, monthCostUsd: 0,
+      todayMissing: 0, trailing7dMissing: 0, monthMissing: 0 });
+    const totals = blank();
     const byTool = Object.create(null);
-    for (const r of rows) {
-      const c = Number(r.cost) || 0;
-      const t = r.tool;
-      if (!byTool[t]) {
-        byTool[t] = { todayCostUsd: 0, trailing7dCostUsd: 0, monthCostUsd: 0 };
-      }
-      if (r.local_day >= weekStartKey) {
-        trailing7dCostUsd += c;
-        byTool[t].trailing7dCostUsd += c;
-      }
-      if (r.local_day >= monthStartKey) {
-        monthCostUsd += c;
-        byTool[t].monthCostUsd += c;
-      }
-      if (r.local_day === todayKey) {
-        todayCostUsd += c;
-        byTool[t].todayCostUsd += c;
+    for (const row of rows) {
+      if (enabledTools?.[row.tool] === false) continue;
+      const tool = byTool[row.tool] ??= blank();
+      for (const [period, start] of [['today', todayKey], ['trailing7d', weekStartKey], ['month', monthStartKey]]) {
+        if (row.local_day < start) continue;
+        for (const target of [totals, tool]) {
+          target[period + 'CostUsd'] += row.cost || 0;
+          target[period + 'Missing'] += row.missing || 0;
+        }
       }
     }
-    for (const t of Object.keys(byTool)) {
-      byTool[t].todayCostUsd = Number(byTool[t].todayCostUsd.toFixed(6));
-      byTool[t].trailing7dCostUsd = Number(byTool[t].trailing7dCostUsd.toFixed(6));
-      byTool[t].monthCostUsd = Number(byTool[t].monthCostUsd.toFixed(6));
+    for (const target of [totals, ...Object.values(byTool)]) {
+      for (const key of ['todayCostUsd', 'trailing7dCostUsd', 'monthCostUsd']) {
+        target[key] = Number(target[key].toFixed(6));
+      }
     }
-    return {
-      todayCostUsd: Number(todayCostUsd.toFixed(6)),
-      trailing7dCostUsd: Number(trailing7dCostUsd.toFixed(6)),
-      monthCostUsd: Number(monthCostUsd.toFixed(6)),
-      byTool,
-    };
+    return { ...totals, byTool };
   }
 
   /**
@@ -1428,6 +1418,8 @@ export class TurnStore {
           COALESCE(SUM(output_tokens), 0) AS week_output,
           COALESCE(SUM(CASE WHEN completed_at_ms >= ? THEN 1 ELSE 0 END), 0) AS today_turns,
           COUNT(*) AS week_turns,
+          SUM(CASE WHEN completed_at_ms >= ? AND (cached_cost_priced = 0 OR cached_cost_partial = 1) THEN 1 ELSE 0 END) AS today_missing,
+          SUM(CASE WHEN cached_cost_priced = 0 OR cached_cost_partial = 1 THEN 1 ELSE 0 END) AS week_missing,
           COALESCE(SUM(CASE WHEN tps IS NOT NULL AND tps > 0 AND COALESCE(timed_output_tokens, output_tokens) > 0
             THEN COALESCE(timed_output_tokens, output_tokens) ELSE 0 END), 0) AS week_tps_output,
           COALESCE(SUM(CASE WHEN tps IS NOT NULL AND tps > 0 AND COALESCE(timed_output_tokens, output_tokens) > 0
@@ -1435,13 +1427,15 @@ export class TurnStore {
          FROM turns
          WHERE tool = 'claude' AND host = ? AND completed_at_ms >= ?`
       )
-      .get(todayStartMs, todayStartMs, todayStartMs, todayStartMs, host, weekStartMs);
+      .get(todayStartMs, todayStartMs, todayStartMs, todayStartMs, todayStartMs, host, weekStartMs);
     const round = (v) => Number((Number(v) || 0).toFixed(6));
     const weekOutput = Number(row?.week_output) || 0;
     const weekTpsOutput = Number(row?.week_tps_output) || 0;
     const activeSeconds = Number(row?.week_active_seconds) || 0;
     const tps = activeSeconds > 0 && weekTpsOutput > 0 ? Number((weekTpsOutput / activeSeconds).toFixed(1)) : null;
     return {
+      todayMissing: row?.today_missing || 0,
+      trailing7dMissing: row?.week_missing || 0,
       todayCostUsd: round(row?.today_cost),
       trailing7dCostUsd: round(row?.week_cost),
       todayTokens: round(row?.today_input) + round(row?.today_output),
@@ -1596,29 +1590,32 @@ export class TurnStore {
   getUnpricedModels({ limit = 50 } = {}) {
     this.ensureRollupsReady();
     const safeLimit = Math.min(200, Math.max(1, Math.trunc(Number(limit) || 50)));
-    return this.db
-      .prepare(
-        `SELECT tool, model, COUNT(*) AS turnCount,
-                COALESCE(SUM(total_input_tokens + output_tokens), 0) AS totalTokens,
-                MAX(completed_at_ms) AS lastSeenAtMs
-         FROM turns
-         WHERE cached_cost_priced = 0
-           AND model IS NOT NULL
-           AND TRIM(model) != ''
-           AND LOWER(TRIM(model)) != 'unknown'
-           AND ${STATS_MODEL_SQL}
-         GROUP BY tool, model
-         ORDER BY turnCount DESC, totalTokens DESC
-         LIMIT ?`
-      )
-      .all(safeLimit)
-      .map((r) => ({
-        tool: r.tool,
-        model: r.model,
-        turnCount: Number(r.turnCount) || 0,
-        totalTokens: Number(r.totalTokens) || 0,
-        lastSeenAtMs: Number(r.lastSeenAtMs) || 0,
-      }));
+    const customRates = this.customPricingPath ? loadCustomPricing(this.customPricingPath) : null;
+    const missing = new Map();
+    // In mixed turns the final model can be priced while earlier calls are not.
+    const rows = this.db.prepare(`
+      SELECT tool, model, usage_buckets_json, total_input_tokens, output_tokens, completed_at_ms
+      FROM turns WHERE (cached_cost_priced = 0 OR cached_cost_partial = 1) AND ${STATS_MODEL_SQL}
+    `).iterate();
+    for (const row of rows) {
+      const buckets = sanitizeUsageBuckets(row.usage_buckets_json) ||
+        [{ in: row.total_input_tokens, out: row.output_tokens }];
+      const seen = new Set();
+      for (const bucket of buckets) {
+        const model = (bucket.m || row.model || '').trim() || 'unknown';
+        if (resolveModelPricing(model, customRates)) continue;
+        const key = `${row.tool}\0${model}`;
+        const item = missing.get(key) || { tool: row.tool, model, turnCount: 0, totalTokens: 0, lastSeenAtMs: 0 };
+        if (!seen.has(model)) item.turnCount++;
+        seen.add(model);
+        item.totalTokens += bucket.in + bucket.out;
+        item.lastSeenAtMs = Math.max(item.lastSeenAtMs, row.completed_at_ms);
+        missing.set(key, item);
+      }
+    }
+    return [...missing.values()]
+      .sort((a, b) => b.turnCount - a.turnCount || b.totalTokens - a.totalTokens)
+      .slice(0, safeLimit);
   }
 
   getTurnsByUid(turnUids) {
@@ -2098,6 +2095,8 @@ export class TurnStore {
           resetCreditsText: q?.resetCreditsText ?? null,
           quotaHint: q?.quotaHint ?? null,
           stale: q?.stale === true,
+          quotaFetchedAtMs: q?.fetchedAtMs ?? null,
+          primaryExpired: q?.primaryExpired === true,
           ...(Array.isArray(q?.accounts) && q.accounts.length > 0 ? { accounts: q.accounts } : {}),
           recentSessions,
         };
@@ -2596,6 +2595,7 @@ export class TurnStore {
         costUsd: monthFin.estimatedCostUsd,
         totalTokens: monthFin.totalTokens,
         turnCount: monthFin.turnCount,
+        unpricedTurnCount: monthFin.unpricedTurnCount,
       },
       daily30,
       projects,
@@ -2778,6 +2778,7 @@ export class TurnStore {
         costUsd: monthFin.estimatedCostUsd,
         totalTokens: monthFin.totalTokens,
         turnCount: monthFin.turnCount,
+        unpricedTurnCount: monthFin.unpricedTurnCount,
       },
       daily30,
       projects,
@@ -3224,6 +3225,7 @@ export class TurnStore {
           tool: ag.tool,
           label: ag.label,
           priced: stats.pricedTurnCount > 0,
+          unpricedTurnCount: stats.unpricedTurnCount,
           turnCount: stats.turnCount,
           callCount: stats.callCount,
           totalTokens: stats.totalTokens,

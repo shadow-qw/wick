@@ -19,22 +19,30 @@ extension MeterViewModel {
   // The heatmap always covers 18 weeks regardless of the range picker; fetch its own
   // 130-day slice so a 7-day filter does not blank most cells. Failures retry on the
   // next popover open instead of latching empty forever.
-  func fetchHeatmapIfNeeded() {
-    if heatmapLoading { return }
-    if !heatmapDaily.isEmpty, Date().timeIntervalSince(heatmapFetchedAt) < 600 { return }
+  func fetchHeatmapIfNeeded(force: Bool = false) {
+    let tool = usageToolFilter
+    if heatmapTool != tool {
+      heatmapTool = tool
+      heatmapDaily = []
+      heatmapFetchedAt = .distantPast
+    } else if !force && (heatmapLoading || Date().timeIntervalSince(heatmapFetchedAt) < 600) {
+      return
+    }
+    heatmapSeq &+= 1
+    let seq = heatmapSeq
     heatmapLoading = true
     Task {
-      defer { heatmapLoading = false }
-      guard let url = daemonUrl("/v1/usage", query: [("days", "130"), ("quotas", "0")]) else { return }
+      defer { if seq == heatmapSeq { heatmapLoading = false } }
+      var query: [(String, String?)] = [("days", "130"), ("quotas", "0")]
+      if tool != "all" { query.append(("tool", tool)) }
+      guard let url = daemonUrl("/v1/usage", query: query) else { return }
       let req = DaemonAuth.authorizedRequest(url: url, method: "GET", timeout: 10)
-      if let (data, _) = try? await DaemonAuth.localSession.data(for: req),
-         let decoded = try? JSONDecoder().decode(UsageSummaryResponse.self, from: data),
-         !decoded.daily.isEmpty {
-        await MainActor.run {
-          self.heatmapDaily = decoded.daily
-          self.heatmapFetchedAt = Date()
-        }
-      }
+      guard let (data, _) = try? await DaemonAuth.localSession.data(for: req),
+            let decoded = try? JSONDecoder().decode(UsageSummaryResponse.self, from: data),
+            seq == heatmapSeq, tool == usageToolFilter,
+            UsageQueryKey(days: 130, toolFilter: tool).matches(decoded) else { return }
+      heatmapDaily = decoded.daily
+      heatmapFetchedAt = Date()
     }
   }
 
@@ -47,7 +55,7 @@ extension MeterViewModel {
       silent: silent,
       forceRefresh: forceRefresh,
       inFlightIsForce: usageInFlightIsForce,
-      loading: usageLoading,
+      loading: usageTask != nil,
       activeScope: activeScope,
       lastScope: lastScope,
       elapsedSinceLastStart: Date().timeIntervalSince(usageLastStartedAt)
@@ -58,25 +66,34 @@ extension MeterViewModel {
     if toolFilter != "all" { query.append(("tool", toolFilter)) }
     if forceRefresh { query.append(("refresh", "1")) }
     guard let url = daemonUrl("/v1/usage", query: query) else { return }
+    usageTask?.cancel()
+    if activeScope != lastScope {
+      analyticsTask?.cancel()
+      analyticsSeq &+= 1
+      usageAnalytics = nil
+      usageRefreshFailed = false
+    }
     usageFetchSeq &+= 1
     let seq = usageFetchSeq
     usageInFlightIsForce = forceRefresh
     usageLastStartedAt = Date()
     usageLastFilter = toolFilter
     usageLastDays = days
-    if !silent { usageLoading = true }
+    usageLoading = !silent || activeScope != lastScope
     let req = DaemonAuth.authorizedRequest(url: url, method: "GET", timeout: 20)
 
-    DaemonAuth.localSession.dataTask(with: req) { [weak self] data, resp, _ in
+    usageTask = DaemonAuth.localSession.dataTask(with: req) { [weak self] data, resp, _ in
       let http = resp as? HTTPURLResponse
       let parsed: UsageSummaryResponse? = (http?.statusCode == 200 && data != nil)
         ? (try? JSONDecoder().decode(UsageSummaryResponse.self, from: data!))
         : nil
       DispatchQueue.main.async { [weak self] in
         guard let self = self, self.usageFetchSeq == seq else { return }
+        self.usageTask = nil
         self.usageLoading = false
         self.usageInFlightIsForce = false
         guard let parsed = parsed else {
+          self.usageRefreshFailed = true
           return
         }
         guard UsageFetchGate.shouldAcceptResponse(
@@ -85,9 +102,11 @@ extension MeterViewModel {
           response: parsed,
           activeScope: self.currentUsageScope
         ) else {
-          self.fetchUsageSummary()
+          if activeScope != self.currentUsageScope { self.fetchUsageSummary() }
+          else { self.usageRefreshFailed = true }
           return
         }
+        self.usageRefreshFailed = false
         self.resumeExpiredSessions(parsed)
         self.usageData = parsed
         if let dir = parsed.providersDir, !dir.isEmpty {
@@ -107,7 +126,8 @@ extension MeterViewModel {
           self.fetchAnalytics(days: days, tool: toolFilter)
         }
       }
-    }.resume()
+    }
+    usageTask?.resume()
   }
 
   func incidentStatus(for toolKey: String) -> ProviderIncidentStatus? {
@@ -125,16 +145,21 @@ extension MeterViewModel {
     if targetTool != "all" { query.append(("tool", targetTool)) }
     guard let url = daemonUrl("/v1/analytics", query: query) else { return }
     let req = DaemonAuth.authorizedRequest(url: url, method: "GET", timeout: 8)
-    DaemonAuth.localSession.dataTask(with: req) { [weak self] data, resp, _ in
-      guard (resp as? HTTPURLResponse)?.statusCode == 200,
-            let data,
-            let parsed = try? JSONDecoder().decode(UsageAnalyticsResponse.self, from: data) else {
-        return
-      }
+    analyticsTask?.cancel()
+    analyticsSeq &+= 1
+    let seq = analyticsSeq
+    analyticsTask = DaemonAuth.localSession.dataTask(with: req) { [weak self] data, resp, _ in
+      let result = (resp as? HTTPURLResponse)?.statusCode == 200
+        ? data.flatMap { try? JSONDecoder().decode(UsageAnalyticsResponse.self, from: $0) } : nil
       DispatchQueue.main.async { [weak self] in
-        self?.usageAnalytics = parsed
+        guard let self, self.analyticsSeq == seq else { return }
+        self.analyticsTask = nil
+        guard self.usageDays == targetDays, self.usageToolFilter == targetTool,
+              let result, result.days == targetDays, (result.tool ?? "all") == targetTool else { return }
+        self.usageAnalytics = result
       }
-    }.resume()
+    }
+    analyticsTask?.resume()
   }
 
   func fetchIncidents(refresh: Bool = false) {
@@ -293,8 +318,13 @@ extension MeterViewModel {
 
   func exportUsageCsv() {
     guard let data = matchedUsageData else { return }
-    var lines = ["date,turns,total_input_tokens,output_tokens,total_tokens,estimated_cost_usd,cache_savings_usd"]
+    let privateExport = privacyMode
+    var lines = [privateExport ? "date,turns" : "date,turns,total_input_tokens,output_tokens,total_tokens,estimated_cost_usd,cache_savings_usd"]
     for pt in data.daily where pt.totalTokens > 0 || pt.turnCount > 0 {
+      if privateExport {
+        lines.append("\(pt.date),\(pt.turnCount)")
+        continue
+      }
       let usdStr = pt.estimatedCostUsd.map { String(format: "%.6f", locale: Self.posixLocale, $0) } ?? ""
       let savStr = pt.cacheSavingsUsd.map { String(format: "%.6f", locale: Self.posixLocale, $0) } ?? ""
       lines.append("\(pt.date),\(pt.turnCount),\(pt.totalInputTokens),\(pt.outputTokens),\(pt.totalTokens),\(usdStr),\(savStr)")
@@ -302,7 +332,7 @@ extension MeterViewModel {
     let panel = NSSavePanel()
     panel.allowedContentTypes = [.commaSeparatedText]
     panel.nameFieldStringValue = UsageQueryKey(response: data).csvFilename
-    if panel.runModal() == .OK, let url = panel.url {
+    if panel.runModal() == .OK, let url = panel.url, privacyMode == privateExport {
       do {
         try lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
         statusBanner = "已导出用量账单：\(url.lastPathComponent)"
@@ -314,6 +344,16 @@ extension MeterViewModel {
     }
   }
 
+  private func exportMatchesPrivacy(_ response: URLResponse?, requested: Bool) -> Bool {
+    let masked = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "X-Wick-Redacted") == "1"
+    guard requested == privacyMode, !privacyMode || masked else {
+      bannerIsError = true
+      statusBanner = "隐私设置已变化或后台未完成脱敏，请重新导出"
+      return false
+    }
+    return true
+  }
+
   func exportData(granularity: String, format: String, days: Int? = nil, tool: String? = nil) {
     let targetDays = days ?? usageDays
     let targetTool = tool ?? usageToolFilter
@@ -323,6 +363,8 @@ extension MeterViewModel {
       ("days", "\(targetDays)"),
     ]
     if targetTool != "all" { query.append(("tool", targetTool)) }
+    let privateExport = privacyMode
+    if privateExport { query.append(("privacy", "1")) }
     guard let url = daemonUrl("/v1/export", query: query) else { return }
     let req = DaemonAuth.authorizedRequest(url: url, method: "GET", timeout: 15)
     DaemonAuth.localSession.dataTask(with: req) { [weak self] data, resp, err in
@@ -338,10 +380,11 @@ extension MeterViewModel {
           self.statusBanner = "导出失败：服务未响应"
           return
         }
+        guard self.exportMatchesPrivacy(resp, requested: privateExport) else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [format == "json" ? .json : .commaSeparatedText]
         panel.nameFieldStringValue = "ai-turn-meter-\(granularity)-\(targetTool).\(format == "json" ? "json" : "csv")"
-        if panel.runModal() == .OK, let dst = panel.url {
+        if panel.runModal() == .OK, let dst = panel.url, self.exportMatchesPrivacy(resp, requested: privateExport) {
           do {
             try data.write(to: dst, options: .atomic)
             self.bannerIsError = false
@@ -442,6 +485,16 @@ extension MeterViewModel {
     fetchReceipt()
   }
 
+  private func matchesReceipt(_ data: ReceiptDataResponse) -> Bool {
+    data.date == receiptDate && data.scope == receiptScope &&
+      data.groupBy == receiptGroupBy && data.toolFilter == usageToolFilter
+  }
+
+  var matchedReceiptData: ReceiptDataResponse? {
+    guard let data = receiptData, matchesReceipt(data) else { return nil }
+    return data
+  }
+
   func fetchReceipt(silent: Bool = false) {
     syncReceiptDateForCurrentDayIfNeeded()
     var comps = URLComponents(string: "http://127.0.0.1:\(daemonPort)/v1/receipt")
@@ -457,7 +510,7 @@ extension MeterViewModel {
     guard let url = comps?.url else { return }
     receiptFetchSeq &+= 1
     let seq = receiptFetchSeq
-    if !silent {
+    if !silent || matchedReceiptData == nil {
       receiptLoading = true
       receiptError = nil
     }
@@ -493,6 +546,10 @@ extension MeterViewModel {
           return
         }
         if let parsed = decodedReceipt {
+          guard self.matchesReceipt(parsed) else {
+            self.receiptError = "返回的账单与当前筛选条件不符，请刷新重试"
+            return
+          }
           self.receiptData = parsed
           self.receiptError = nil
         } else {
@@ -515,6 +572,7 @@ extension MeterViewModel {
       URLQueryItem(name: "rate", value: String(format: "%.4g", locale: Self.posixLocale, receiptUsdToCny)),
       URLQueryItem(name: "punchline", value: String(receiptPunchlineIndex)),
     ]
+    if privacyMode { q.append(URLQueryItem(name: "privacy", value: "1")) }
     if receiptHideProjects {
       q.append(URLQueryItem(name: "hideProjects", value: "1"))
     }
@@ -526,6 +584,7 @@ extension MeterViewModel {
   }
 
   func copyReceiptAsciiToClipboard() {
+    let privateExport = privacyMode
     guard let url = buildReceiptExportUrl(format: "ascii") else { return }
     let req = DaemonAuth.authorizedRequest(url: url, method: "GET", timeout: 15)
     DaemonAuth.localSession.dataTask(with: req) { [weak self] data, resp, _ in
@@ -537,6 +596,7 @@ extension MeterViewModel {
           self?.statusBanner = "获取文本小票失败"
           return
         }
+        guard self.exportMatchesPrivacy(resp, requested: privateExport) else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
         self.bannerIsError = false
@@ -546,6 +606,7 @@ extension MeterViewModel {
   }
 
   func exportReceiptSvg() {
+    let privateExport = privacyMode
     guard let url = buildReceiptExportUrl(format: "svg") else { return }
     let req = DaemonAuth.authorizedRequest(url: url, method: "GET", timeout: 15)
     DaemonAuth.localSession.dataTask(with: req) { [weak self] data, resp, _ in
@@ -557,10 +618,11 @@ extension MeterViewModel {
           self?.statusBanner = "生成 SVG 小票失败"
           return
         }
+        guard self.exportMatchesPrivacy(resp, requested: privateExport) else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.svg]
         panel.nameFieldStringValue = "ai-turn-meter-receipt-\(self.receiptDate).svg"
-        if panel.runModal() == .OK, let outUrl = panel.url {
+        if panel.runModal() == .OK, let outUrl = panel.url, self.exportMatchesPrivacy(resp, requested: privateExport) {
           do {
             try data.write(to: outUrl, options: .atomic)
             self.bannerIsError = false

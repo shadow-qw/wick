@@ -93,7 +93,7 @@ final class MeterViewModel: ObservableObject {
     static let privacyMode = "aiTurnMeter.privacyMode"
   }
 
-  @Published var version: String = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.3.3"
+  @Published var version: String = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.3.6"
   @Published var daemonVersion: String? = nil
   @Published var updateFeedUrl: String? = nil
   @Published var daemonOnline: Bool = false
@@ -419,6 +419,12 @@ final class MeterViewModel: ObservableObject {
   var appsStatusSeq: UInt64 = 0
   var stateLightSeq: UInt64 = 0
   var usageFetchSeq: UInt64 = 0
+  var usageTask: URLSessionDataTask?
+  var analyticsTask: URLSessionDataTask?
+  var analyticsSeq: UInt64 = 0
+  var heatmapSeq: UInt64 = 0
+  var heatmapTool = ""
+  @Published var usageRefreshFailed = false
   var sheetPresentSeq: UInt64 = 0
   struct PendingConfigPost {
     let jsonData: Data
