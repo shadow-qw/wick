@@ -31,7 +31,7 @@ struct SessionTimelineSheetView: View {
 
       if let summary = timeline?.summary {
         HStack(spacing: 14) {
-          summaryBadge(label: "轮次", value: "\(summary.turnCount)")
+          summaryBadge(label: "记录", value: summary.countLabel)
           summaryBadge(label: "峰值上下文", value: PrivacyRedactor.redactTokens(MeterFormat.tokens(summary.peakInputTokens), enabled: viewModel.privacyMode))
           summaryBadge(label: "累计估算费用", value: PrivacyRedactor.redactCost(MeterFormat.usd(summary.totalCostUsd), enabled: viewModel.privacyMode))
           summaryBadge(

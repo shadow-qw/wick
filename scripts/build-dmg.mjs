@@ -3,6 +3,7 @@
  * Build standalone macOS `Wick.app` (Apple Silicon arm64) and package into
  * `dist/Wick-<version>-arm64.dmg` with self-contained Node >= 22.5 runtime.
  */
+import { writeReleaseChecksums } from './release-checksums.mjs';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
@@ -699,6 +700,7 @@ function main() {
 
   const dmgSha256 = createHash('sha256').update(readFileSync(outDmg)).digest('hex');
   writeFileSync(`${outDmg}.sha256`, `${dmgSha256}  ${basename(outDmg)}\n`);
+  writeReleaseChecksums(distDir, version);
 
   rmSync(stageDir, { recursive: true, force: true });
   console.log(`Built DMG: ${outDmg}`);

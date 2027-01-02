@@ -178,10 +178,12 @@ struct PluginsSettingsPaneView: View {
                     let subText: String = {
                       if let err = meta.error, !err.isEmpty { return err }
                       if let win = firstWin {
-                        let pct = Int(vm.quotaDisplayMode.displayPct(fromRemaining: win.remainingPct).rounded())
+                        let title = win.displayTitle(privacy: vm.privacyMode)
+                        guard win.isCurrent(at: Date()) else { return "\(title) 新周期未同步" }
+                        let pct = vm.quotaDisplayMode.displayPct(fromRemaining: win.remainingPct)
                         let costStr = (card?.billingSummary?.periodCost ?? card?.days30.costUsd)
                           .map { " · \(PrivacyRedactor.redactCost(MeterFormat.money($0, symbol: sym), enabled: vm.privacyMode))" } ?? ""
-                        return "\(win.title) \(vm.quotaDisplayMode.verbLabel) \(pct)%\(costStr)"
+                        return "\(title) \(vm.quotaDisplayMode.verbLabel) \(MeterFormat.pct(pct))\(costStr)"
                       }
                       return meta.fileName ?? meta.key
                     }()

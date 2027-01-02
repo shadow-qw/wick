@@ -93,7 +93,7 @@ final class MeterViewModel: ObservableObject {
     static let privacyMode = "aiTurnMeter.privacyMode"
   }
 
-  @Published var version: String = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.3.6"
+  @Published var version: String = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "0.3.7"
   @Published var daemonVersion: String? = nil
   @Published var updateFeedUrl: String? = nil
   @Published var daemonOnline: Bool = false
@@ -317,6 +317,8 @@ final class MeterViewModel: ObservableObject {
   @Published var usageData: UsageSummaryResponse? = nil
   @Published var heatmapDaily: [UsageDailyPoint] = []
   @Published var usageLoading: Bool = false
+  @Published var antigravityRefreshing = false
+  @Published var antigravityRefreshFailed = false
 
   // Daily Receipt (Day Card) state
   @Published var receiptData: ReceiptDataResponse? = nil
@@ -624,6 +626,8 @@ final class MeterViewModel: ObservableObject {
 
   func pollTick() {
     guard !busy else { return }
+    // Advance the optional countdown locally, even when no new usage arrives.
+    if showMenuBarExtra && menuBarConfig.items.contains(.quotaReset) { onStateUpdated?() }
     let hasVisible = hasVisibleAppWindow
     let proxyInterval: TimeInterval = hasVisible ? 30 : 120
     if Date().timeIntervalSince(lastProxyCheckAt) >= proxyInterval {

@@ -105,15 +105,15 @@ public enum MeterFormat {
     return "\(str)%"
   }
 
-  public static func timeText(_ ms: Double?) -> String {
+  public static func timeText(_ ms: Double?, relativeTo now: Date = Date(), includeToday: Bool = false) -> String {
     guard let ms = ms, ms.isFinite, ms > 0 else { return "" }
     let date = Date(timeIntervalSince1970: ms / 1000.0)
-    let isToday = Calendar.current.isDateInToday(date)
+    let isToday = Calendar.current.isDate(date, inSameDayAs: now)
     timeFmtLock.lock()
     defer { timeFmtLock.unlock() }
     let fmt = isToday ? todayTimeFormatter : pastDateTimeFormatter
     fmt.timeZone = TimeZone.current
-    return fmt.string(from: date)
+    return (includeToday && isToday ? "今天 " : "") + fmt.string(from: date)
   }
 
   public static func shortDate(_ ymd: String) -> String {

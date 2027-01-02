@@ -46,6 +46,16 @@ function getMsg(row) {
   return msg;
 }
 
+function generationModel(md) {
+  const model = typeof md?.generation_model === 'string' ? md.generation_model.trim() : '';
+  // The generic compactor id alone tells us nothing about its underlying model.
+  if (model === 'compactor' && Array.isArray(md.response_dimensions)) {
+    const metric = md.response_dimensions.find((d) => d?.kind?.Metric?.label === 'Model')?.kind.Metric;
+    if (metric?.value === 'Compactor (Luna)') return 'gpt-6-luna';
+  }
+  return model || null;
+}
+
 function inferenceFromNode(row, msg) {
   const md = messageMeta(msg);
   const metrics = md.metrics && typeof md.metrics === 'object' ? md.metrics : null;
@@ -59,9 +69,7 @@ function inferenceFromNode(row, msg) {
   return {
     nodeId: Number(row.node_id),
     requestId: typeof md.request_id === 'string' && md.request_id.trim() ? md.request_id.trim() : null,
-    model:
-      (typeof md.generation_model === 'string' && md.generation_model.trim()) ||
-      null,
+    model: generationModel(md),
     startedAtMs,
     completedAtMs,
     uncachedInput: uncachedInput ?? 0,
@@ -468,7 +476,7 @@ function compactMessage(msg) {
       request_id: typeof md?.request_id === 'string' ? md.request_id : null,
       started_generation_at: md?.started_generation_at ?? null,
       created_at: md?.created_at ?? null,
-      generation_model: typeof md?.generation_model === 'string' ? md.generation_model : null,
+      generation_model: generationModel(md),
       finish_reason: typeof md?.finish_reason === 'string' ? md.finish_reason : null,
       metrics: metrics
         ? {

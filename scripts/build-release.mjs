@@ -7,6 +7,7 @@
  *   node scripts/build-release.mjs [--repo=owner/ai-turn-meter]
  */
 import { createHash } from 'node:crypto';
+import { writeReleaseChecksums } from './release-checksums.mjs';
 import { execFileSync } from 'node:child_process';
 import {
   cpSync,
@@ -314,6 +315,7 @@ async function main() {
   const sha256 = createDeterministicTarGz(stageRoot, folderName, outTarball);
   rmSync(stageRoot, { recursive: true, force: true });
   writeFileSync(`${outTarball}.sha256`, `${sha256}  ${basename(outTarball)}\n`);
+  writeReleaseChecksums(distDir, version);
 
   if (verifyFormulaOnly) {
     verifyFormulaSha256(formulaPath, sha256);

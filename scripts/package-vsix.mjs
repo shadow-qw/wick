@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { writeReleaseChecksums } from './release-checksums.mjs';
 import { execFileSync } from 'node:child_process';
 import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -73,3 +74,4 @@ with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as zf:
 
 rmSync(STAGE_DIR, { recursive: true, force: true });
 console.log(`Packaged VSIX: ${OUT_VSIX}`);
+writeReleaseChecksums(DIST_DIR, pkg.version);

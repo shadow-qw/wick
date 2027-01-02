@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { DevinAdapter, parseDevinSessionRows, parseDevinSessionsDatabase } from '../packages/daemon/src/adapters/devin.mjs';
 import { TurnStore } from '../packages/daemon/src/store.mjs';
-import { fetchDevinQuota } from '../packages/daemon/src/quota.mjs';
+import { assembleAllQuotas, fetchDevinQuota } from '../packages/daemon/src/quota.mjs';
 
 function assistant(nodeId, parent, req, metrics, content = '', createdSec = 1000) {
   return [
@@ -66,6 +66,27 @@ function makeFixture(root) {
   db.close();
   return dbPath;
 }
+
+test('Devin uses Luna only for a compactor whose Model metric identifies it', () => {
+  const root = mkdtempSync(join(tmpdir(), 'atm-devin-compactor-'));
+  const db = new DatabaseSync(makeFixture(root));
+  try {
+    const update = db.prepare(`UPDATE message_nodes SET chat_message =
+      json_set(chat_message, '$.metadata.generation_model', 'compactor',
+               '$.metadata.response_dimensions', json(?)) WHERE node_id = 8`);
+    for (const [label, value, expected] of [
+      ['Model', 'Compactor (Luna)', 'gpt-6-luna'],
+      ['Model', 'Compactor (Other)', 'compactor'],
+      ['Other', 'Compactor (Luna)', 'compactor'],
+    ]) {
+      update.run(JSON.stringify([{ kind: { Metric: { label, value } } }]));
+      assert.equal(parseDevinSessionsDatabase(db)[1].usageBuckets[0].m, expected);
+    }
+  } finally {
+    db.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test('Devin parser follows main chain, dedupes repeated request ids, and computes token/TPS totals', () => {
   const root = mkdtempSync(join(tmpdir(), 'atm-devin-fixture-'));
@@ -173,6 +194,8 @@ test('Devin quota falls back to cached desktop plan when language server is abse
   assert.equal(q.planTitle, 'Pro');
   assert.equal(q.quotaWindows.length, 2);
   assert.match(q.quotaHint, /缓存/);
+  assert.ok(q.quotaWindows.every(window => window.clientCache === true));
+  assert.equal(assembleAllQuotas({ devin: q }).all.quotaWindows[0].clientCache, true);
 });
 
 test('Devin parser captures post-compaction orphan inference nodes as a synthetic turn', () => {

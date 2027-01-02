@@ -47,7 +47,7 @@ final class CostHistoryFlyoutController: NSObject {
         }
       }
       showWorkItem = item
-      let delay: TimeInterval = (panel?.isVisible ?? false) ? 0.0 : 0.08
+      let delay: TimeInterval = (panel?.isVisible ?? false) ? 0.0 : 0.28
       DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
     } else {
       showWorkItem?.cancel()
@@ -331,6 +331,11 @@ private struct CostHistoryDetailFlyoutView: View {
     let breakdowns = card.breakdowns ?? []
 
     VStack(alignment: .leading, spacing: 10) {
+      if !vm.privacyMode, let explanation = card.month?.partialCostExplanation {
+        Label(explanation, systemImage: "info.circle")
+          .font(.system(size: 11)).foregroundColor(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
       // 30-day vertical bar chart with Y-axis + yellow peak cap + continuous bar scrubbing
       if !points.isEmpty {
         VStack(alignment: .leading, spacing: 4) {

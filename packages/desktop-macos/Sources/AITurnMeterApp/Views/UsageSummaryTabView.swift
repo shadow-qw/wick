@@ -6,7 +6,6 @@ struct UsageSummaryTabView: View {
   @State private var hoveredDay: UsageDailyPoint? = nil
   @State private var selectedDrilldownDate: String? = nil
   @State private var hoveredPeriod: Int? = nil
-  @State private var hoveredToolChip: String? = nil
   @State private var chartMetric: String = "cost"
 
   private let dayOptions: [(Int, String)] = [
@@ -69,14 +68,23 @@ struct UsageSummaryTabView: View {
 
         Spacer()
 
-        ScrollView(.horizontal, showsIndicators: false) {
-          HStack(spacing: 4) {
-            filterChip(key: "all", label: "全部")
-            ForEach(vm.orderedKeys, id: \.self) { k in
-              filterChip(key: k, label: vm.toolShortTitle(for: k))
-            }
+        Picker("筛选软件", selection: Binding(
+          get: { vm.usageToolFilter },
+          set: { key in
+            vm.usageToolFilter = key
+            vm.fetchUsageSummary()
+            vm.fetchHeatmapIfNeeded()
+            if vm.usageGroupMode == "daily" { vm.fetchReceipt(silent: true) }
+          }
+        )) {
+          Text("全部软件").tag("all")
+          ForEach(vm.orderedKeys, id: \.self) { key in
+            Text(vm.toolShortTitle(for: key)).tag(key)
           }
         }
+        .labelsHidden()
+        .controlSize(.small)
+        .frame(maxWidth: 128)
 
         if vm.usageLoading {
           ProgressView().controlSize(.small)
@@ -176,15 +184,19 @@ struct UsageSummaryTabView: View {
                 }
 
                 HStack(spacing: 0) {
-                  summaryCol(title: "对话轮次", value: String(data.totals.turnCount))
-                  summaryCol(title: "模型调用", value: String(data.totals.callCount))
+                  summaryCol(title: "对话轮次", value: String(data.totals.conversationTurnCount))
+                  summaryCol(title: "模型调用", value: String(data.totals.modelCalls))
+                  if let bills = data.totals.cloudTurnCount, bills > 0 {
+                    summaryCol(title: "云端账单", value: String(bills))
+                      .help("未匹配本地轮次的 Cursor 账单。仅计入用量和费用，不计入轮次和调用。")
+                  }
                   summaryCol(title: "非缓存输入", value: PrivacyRedactor.redactTokens(MeterFormat.tokens(data.totals.uncachedInputTokens), enabled: vm.privacyMode))
                   summaryCol(title: "缓存读取量", value: PrivacyRedactor.redactTokens(MeterFormat.tokens(data.totals.cacheReadTokens), enabled: vm.privacyMode))
                   summaryCol(title: "完整计价率", value: MeterFormat.pct(data.totals.fullyPricedPct))
-                    .help("所有调用均已计价的轮次占比")
+                    .help("已完整计价的记录占比")
                 }
                 if data.totals.unpricedTurnCount > 0 {
-                  Text("有 \(data.totals.unpricedTurnCount) 轮未计价或仅部分计价。费用仅含已知部分，可在设置中查看缺价模型。")
+                  Text("有 \(data.totals.unpricedTurnCount) 条记录未计价或仅部分计价。费用仅含已知部分，可在设置中查看缺价模型。")
                     .font(.system(size: 11))
                     .foregroundColor(WickPalette.warning)
                 }
@@ -222,7 +234,7 @@ struct UsageSummaryTabView: View {
                     if let pt = hoveredDay {
                       let cStr = PrivacyRedactor.redactCost(MeterFormat.usd(pt.estimatedCostUsd), enabled: vm.privacyMode)
                       let tStr = PrivacyRedactor.redactTokens(MeterFormat.tokens(pt.totalTokens), enabled: vm.privacyMode)
-                      Text("\(pt.date) · \(cStr) · \(tStr) · \(pt.turnCount) 轮")
+                      Text("\(pt.date) · \(cStr) · \(tStr) · \(pt.countLabel)")
                         .font(.system(size: 11.5, weight: .medium))
                         .monospacedDigit()
                         .foregroundColor(.primary)
@@ -352,7 +364,7 @@ struct UsageSummaryTabView: View {
                       let tok = PrivacyRedactor.redactTokens(MeterFormat.tokens(row.totalTokens), enabled: vm.privacyMode)
                       breakdownRow(
                         title: row.toolLabel,
-                        subtitle: "\(row.turnCount) 轮 · \(tok) · 缓存 \(MeterFormat.pct(row.cacheRatePct))",
+                        subtitle: "\(row.countLabel) · \(tok) · 缓存 \(MeterFormat.pct(row.cacheRatePct))",
                         share: row.sharePct / 100.0,
                         costText: PrivacyRedactor.redactCost(MeterFormat.usd(row.estimatedCostUsd), enabled: vm.privacyMode)
                       )
@@ -372,7 +384,7 @@ struct UsageSummaryTabView: View {
                       let tok = PrivacyRedactor.redactTokens(MeterFormat.tokens(row.totalTokens), enabled: vm.privacyMode)
                       breakdownRow(
                         title: PrivacyRedactor.redactText(row.name, enabled: vm.privacyMode),
-                        subtitle: "\(PrivacyRedactor.redactPath(row.path, enabled: vm.privacyMode)) · \(row.turnCount) 轮 · \(tok)",
+                        subtitle: "\(PrivacyRedactor.redactPath(row.path, enabled: vm.privacyMode)) · \(row.countLabel) · \(tok)",
                         share: row.sharePct / 100.0,
                         costText: PrivacyRedactor.redactCost(MeterFormat.usd(row.estimatedCostUsd), enabled: vm.privacyMode)
                       )
@@ -399,7 +411,7 @@ struct UsageSummaryTabView: View {
                       let rawCost = row.priced ? MeterFormat.usd(row.estimatedCostUsd) : "未定价"
                       breakdownRow(
                         title: row.model,
-                        subtitle: "\(row.toolLabel) · \(row.turnCount) 轮 · \(tok)\(thinkingPart)",
+                        subtitle: "\(row.toolLabel) · \(row.countLabel) · \(tok)\(thinkingPart)",
                         share: row.sharePct / 100.0,
                         costText: row.priced ? PrivacyRedactor.redactCost(rawCost, enabled: vm.privacyMode) : rawCost
                       )
@@ -504,33 +516,15 @@ struct UsageSummaryTabView: View {
                         }
 
                         if let win = firstWin {
-                          let pct = vm.quotaDisplayMode.displayPct(fromRemaining: win.remainingPct)
-                          let barColor: Color = {
-                            switch win.healthLevel {
-                            case .critical: return WickPalette.critical
-                            case .warning: return WickPalette.warning
-                            case .normal: return WickPalette.quotaNormal
-                            }
-                          }()
-                          HStack(spacing: 8) {
-                            GeometryReader { geo in
-                              ZStack(alignment: .leading) {
-                                Capsule().fill(WickPalette.trackBackground)
-                                Capsule()
-                                  .fill(barColor)
-                                  .frame(width: max(4, geo.size.width * CGFloat(min(1, max(0, pct / 100.0)))))
-                              }
-                            }
-                            .frame(height: 4.5)
-
-                            let todayStr = PrivacyRedactor.redactCost(MeterFormat.money(todayCost, symbol: sym), enabled: vm.privacyMode)
-                            Text("\(win.title) \(vm.quotaDisplayMode.verbLabel) \(Int(pct.rounded()))% · 今日 \(todayStr)")
-                              .font(.system(size: 10.5))
-                              .monospacedDigit()
-                              .foregroundColor(.secondary)
-                              .lineLimit(1)
+                          let todayStr = PrivacyRedactor.redactCost(MeterFormat.money(todayCost, symbol: sym), enabled: vm.privacyMode)
+                          TimelineView(.periodic(from: .now, by: 30)) { context in
+                            QuotaWindowRow(window: win, mode: vm.quotaDisplayMode, privacy: vm.privacyMode,
+                                           now: context.date,
+                                           condition: win.condition(at: context.date, config: vm.alertConfig,
+                                             cached: card?.stale == true || vm.usageRefreshFailed || !vm.isActiveOverall),
+                                           config: vm.alertConfig, settings: true, detail: "今日 \(todayStr)")
                           }
-                        } else if let hint = card?.quotaHint ?? meta.error {
+                        } else if let hint = card?.displayQuotaHint ?? meta.error {
                           Text(hint)
                             .font(.system(size: 11))
                             .foregroundColor(.secondary)
@@ -575,7 +569,7 @@ struct UsageSummaryTabView: View {
       guard let pt else { return "暂无统计记录" }
       let costStr = PrivacyRedactor.redactCost(MeterFormat.usd(pt.estimatedCostUsd), enabled: vm.privacyMode)
       let tokStr = PrivacyRedactor.redactTokens(MeterFormat.tokens(pt.totalTokens), enabled: vm.privacyMode)
-      return "\(costStr) · \(tokStr) · \(pt.turnCount) 轮"
+      return "\(costStr) · \(tokStr) · \(pt.countLabel)"
     }()
 
     SettingsGroupCard {
@@ -636,30 +630,6 @@ struct UsageSummaryTabView: View {
         .minimumScaleFactor(0.8)
     }
     .frame(maxWidth: .infinity, alignment: .leading)
-  }
-
-  private func filterChip(key: String, label: String) -> some View {
-    let active = vm.usageToolFilter == key
-    let hovered = hoveredToolChip == key
-    return Button(label) {
-      vm.usageToolFilter = key
-      vm.fetchUsageSummary()
-      vm.fetchHeatmapIfNeeded()
-      if vm.usageGroupMode == "daily" {
-        vm.fetchReceipt(silent: true)
-      }
-    }
-    .buttonStyle(.plain)
-    .font(.system(size: 11, weight: active ? .medium : .regular))
-    .foregroundColor(active ? .primary : (hovered ? .primary : .secondary))
-    .padding(.horizontal, 8)
-    .padding(.vertical, 4)
-    .background(active ? Color.primary.opacity(0.10) : (hovered ? Color.primary.opacity(0.05) : Color.clear))
-    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-    .onHover { inside in
-      if inside { hoveredToolChip = key }
-      else if hoveredToolChip == key { hoveredToolChip = nil }
-    }
   }
 
   private func breakdownRow(
@@ -747,7 +717,7 @@ struct UsageSummaryTabView: View {
     let tools = row.tools ?? []
     let subtitleParts: [String] = {
       var parts: [String] = [
-        "\(row.turnCount) 轮",
+        "\(row.countLabel)",
         PrivacyRedactor.redactTokens(MeterFormat.tokens(row.totalTokens), enabled: vm.privacyMode),
       ]
       if let think = row.thinkingTokens, think > 0 {
@@ -880,7 +850,7 @@ private struct UsageHeatmapView: View {
           key: key,
           tokens: pt?.totalTokens ?? 0,
           costUsd: pt?.estimatedCostUsd ?? nil,
-          turns: pt?.turnCount ?? 0
+          turns: pt?.conversationTurnCount ?? 0
         ))
       }
       weeksOut.append(col)

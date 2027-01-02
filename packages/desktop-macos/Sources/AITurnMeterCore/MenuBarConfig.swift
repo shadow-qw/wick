@@ -2,6 +2,7 @@ import Foundation
 
 public enum MenuBarMetricItem: String, CaseIterable, Codable, Identifiable, Sendable {
   case quotaPct = "quotaPct"
+  case quotaReset = "quotaReset"
   case billingAmount = "billingAmount"
   case todayTokens = "todayTokens"
   case todayCost = "todayCost"
@@ -16,6 +17,7 @@ public enum MenuBarMetricItem: String, CaseIterable, Codable, Identifiable, Send
   public var title: String {
     switch self {
     case .quotaPct: return "配额百分比"
+    case .quotaReset: return "重置倒计时"
     case .billingAmount: return "配额 / 周期金额"
     case .todayTokens: return "今日 Token 用量"
     case .todayCost: return "今日估算费用"
@@ -30,6 +32,7 @@ public enum MenuBarMetricItem: String, CaseIterable, Codable, Identifiable, Send
   public var shortTitle: String {
     switch self {
     case .quotaPct: return "配额%"
+    case .quotaReset: return "重置"
     case .billingAmount: return "金额"
     case .todayTokens: return "今日用量"
     case .todayCost: return "今日费用"
@@ -44,6 +47,7 @@ public enum MenuBarMetricItem: String, CaseIterable, Codable, Identifiable, Send
   public var subtitle: String {
     switch self {
     case .quotaPct: return "如 剩75% / 用25%"
+    case .quotaReset: return "所选软件中最早重置的主额度"
     case .billingAmount: return "外部或按额度的可用/已用金额"
     case .todayTokens: return "今日累计输入与输出 Token"
     case .todayCost: return "今日按模型定价估算的费用"
@@ -58,6 +62,7 @@ public enum MenuBarMetricItem: String, CaseIterable, Codable, Identifiable, Send
   public var systemImage: String {
     switch self {
     case .quotaPct: return "percent"
+    case .quotaReset: return "timer"
     case .billingAmount: return "yensign.circle"
     case .todayTokens: return "sum"
     case .todayCost: return "dollarsign.circle"
@@ -79,7 +84,7 @@ public enum MenuBarMetricItem: String, CaseIterable, Codable, Identifiable, Send
   }
 
   public var usesProviderMetric: Bool {
-    self == .quotaPct || self == .billingAmount
+    self == .quotaPct || self == .quotaReset || self == .billingAmount
   }
 
   public func sampleValue(
@@ -93,6 +98,8 @@ public enum MenuBarMetricItem: String, CaseIterable, Codable, Identifiable, Send
     switch self {
     case .quotaPct:
       return showProviderName ? "Codex \(pctCore)" : pctCore
+    case .quotaReset:
+      return showProviderName ? "Codex ↻1h25m" : "↻1h25m"
     case .billingAmount:
       return showProviderName ? "司内 ¥1085" : "¥1085"
     case .todayTokens:
@@ -190,6 +197,7 @@ public struct PopoverSectionsConfig: Equatable, Codable, Sendable {
   public var showRecentWindows: Bool
   public var showRecentSessions: Bool
   public var showFooterModelInfo: Bool
+  public var showAntigravityClaudeGPTQuota: Bool
   public var providerTabVisibility: [String: Bool]
 
   public init(
@@ -197,12 +205,14 @@ public struct PopoverSectionsConfig: Equatable, Codable, Sendable {
     showRecentWindows: Bool = false,
     showRecentSessions: Bool = true,
     showFooterModelInfo: Bool = true,
+    showAntigravityClaudeGPTQuota: Bool = true,
     providerTabVisibility: [String: Bool] = [:]
   ) {
     self.showMiniChart = showMiniChart
     self.showRecentWindows = showRecentWindows
     self.showRecentSessions = showRecentSessions
     self.showFooterModelInfo = showFooterModelInfo
+    self.showAntigravityClaudeGPTQuota = showAntigravityClaudeGPTQuota
     self.providerTabVisibility = providerTabVisibility
   }
 
@@ -227,6 +237,7 @@ public struct PopoverSectionsConfig: Equatable, Codable, Sendable {
     case showRecentWindows
     case showRecentSessions
     case showFooterModelInfo
+    case showAntigravityClaudeGPTQuota
     case providerTabVisibility
   }
 
@@ -236,6 +247,7 @@ public struct PopoverSectionsConfig: Equatable, Codable, Sendable {
     self.showRecentWindows = try c.decodeIfPresent(Bool.self, forKey: .showRecentWindows) ?? false
     self.showRecentSessions = try c.decodeIfPresent(Bool.self, forKey: .showRecentSessions) ?? true
     self.showFooterModelInfo = try c.decodeIfPresent(Bool.self, forKey: .showFooterModelInfo) ?? true
+    self.showAntigravityClaudeGPTQuota = try c.decodeIfPresent(Bool.self, forKey: .showAntigravityClaudeGPTQuota) ?? true
     self.providerTabVisibility = try c.decodeIfPresent([String: Bool].self, forKey: .providerTabVisibility) ?? [:]
   }
 }
@@ -464,7 +476,7 @@ public enum MenuBarFormatter {
 
       let part = formatSingleMetric(
         item,
-        targetProviders: (item == .quotaPct || item == .billingAmount) ? quotaProviders : targetProviders,
+        targetProviders: item.usesProviderMetric ? quotaProviders : targetProviders,
         config: config,
         usageScope: usageScope,
         quotaDisplayMode: quotaDisplayMode,
@@ -476,6 +488,7 @@ public enum MenuBarFormatter {
       i += 1
     }
 
+    if segments.isEmpty && config.items == [.quotaReset] { return "—" }
     if segments.isEmpty && !snapshot.useSampleFallback && config.items == [.quotaPct] {
       if snapshot.focusedProvider != nil && snapshot.focusedProvider != "all" { return "—" }
       let fallbackCost = formatSingleMetric(
@@ -522,8 +535,8 @@ public enum MenuBarFormatter {
     quotaMode: QuotaDisplayMode,
     showPrefix: Bool
   ) -> String {
-    let pct = Int(quotaMode.displayPct(fromRemaining: remainingPct).rounded())
-    return showPrefix ? "\(quotaMode.compactPrefix)\(pct)%" : "\(pct)%"
+    let pct = MeterFormat.pct(quotaMode.displayPct(fromRemaining: remainingPct))
+    return showPrefix ? quotaMode.compactPrefix + pct : pct
   }
 
   private static func formatMergedQuotaAndAmount(
@@ -593,6 +606,17 @@ public enum MenuBarFormatter {
     snapshot: MenuBarRenderSnapshot
   ) -> String {
     switch item {
+    case .quotaReset:
+      let now = Date()
+      let next = targetProviders.compactMap { key -> (key: String, end: Double)? in
+        guard let end = snapshot.cards[key]?.livePrimary(at: now)?.resetAtMs else { return nil }
+        return (key, end)
+      }.min { $0.end < $1.end }
+      if let next, let countdown = MeterFormat.compactCountdown(until: next.end, now: now) {
+        let prefix = config.showProviderName ? label(for: next.key, snapshot: snapshot) + " " : ""
+        return prefix + "↻" + countdown
+      }
+
     case .quotaPct:
       var parts: [String] = []
       for key in targetProviders {
@@ -720,15 +744,15 @@ public enum MenuBarFormatter {
         let isBillingOnly = (card.isExternal == true || key.hasPrefix("ext:")) && card.today.turnCount == 0
         if isBillingOnly { continue }
         found = true
-        total += card.today.turnCount
+        total += card.today.conversationTurnCount
       }
       return found ? total : nil
     }
     if let allCard = snapshot.cards["all"],
        (allCard.today.turnCount > 0 || (snapshot.todayFallback?.turnCount ?? 0) == 0) {
-      return allCard.today.turnCount
+      return allCard.today.conversationTurnCount
     }
-    return snapshot.todayFallback?.turnCount
+    return snapshot.todayFallback?.conversationTurnCount
   }
 
   private static func scopedMoneyString(

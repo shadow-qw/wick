@@ -497,7 +497,9 @@ struct RecentTurnsTabView: View {
             metricPill(model + ((s.modelCount ?? 1) > 1 ? " +\((s.modelCount ?? 1) - 1)" : ""))
           }
           if let turns = s.turnCount {
-            metricPill("\(turns) 轮")
+            let bills = s.cloudTurnCount ?? 0
+            if turns > bills { metricPill("\(turns - bills) 轮") }
+            if bills > 0 { metricPill("\(bills) 条账单") }
           }
           metricPill(PrivacyRedactor.redactTokens(MeterFormat.tokens(s.totalTokens), enabled: vm.privacyMode))
           if let tps = s.avgTps, tps > 0 {

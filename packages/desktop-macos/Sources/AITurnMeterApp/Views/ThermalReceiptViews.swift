@@ -314,8 +314,11 @@ private struct ThermalReceiptCardView: View {
       // Section 3: 4 Key Summary Stats
       VStack(spacing: 6) {
         kvRow("连续使用", "\(receipt.streakDays ?? 0) 天")
-        kvRow("请求数", fmtInt(receipt.totals.callCount))
-        kvRow("对话轮次", fmtInt(receipt.totals.turnCount))
+        kvRow("请求数", fmtInt(receipt.totals.modelCalls))
+        kvRow("对话轮次", fmtInt(receipt.totals.conversationTurnCount))
+        if let bills = receipt.totals.cloudTurnCount, bills > 0 {
+          kvRow("云端账单", fmtInt(bills))
+        }
         kvRow("对比日均", receipt.vsDailyAvgRatio.map { String(format: "%.1f×", $0) } ?? "--")
       }
       .padding(.vertical, 13)
@@ -795,7 +798,7 @@ struct DailyReceiptSectionView: View {
                     Text(day.date)
                       .font(.system(size: 11.5, weight: selected ? .semibold : .medium, design: .monospaced))
                       .foregroundColor(selected ? WickPalette.accent : .primary)
-                    Text("\(day.turnCount) 轮")
+                    Text(day.countLabel)
                       .font(.system(size: 11))
                       .foregroundColor(.secondary)
                     Spacer()

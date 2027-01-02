@@ -5,8 +5,16 @@
  * Rates are USD per 1M tokens and mirror public API list prices / CodexBar CostUsagePricing.
  * `thresholdTokens` indicates per-request input size above which long-context rates apply.
  */
-export const PRICING_DATA_VERSION = '2026-12-11.1';
+export const PRICING_DATA_VERSION = '2026-12-27.2';
 export const PRICING_DATA_SOURCE = 'built-in-static-table';
+
+// Cursor's CUA bot routes requests to different models. The October 2026
+// invoices consistently implied this rate, but later invoices differ.
+export const CURSOR_CUA_OCT_2026 = {
+  fromMs: Date.UTC(2026, 9, 1),
+  untilMs: Date.UTC(2026, 10, 1),
+  rate: { input: 0.2, cacheRead: 0.02, cacheWrite: 0.25, output: 1.2 },
+};
 
 export const MODEL_PRICING_PER_M = {
   // OpenAI / Codex
@@ -167,6 +175,8 @@ export const MODEL_PRICING_PER_M = {
   'codex-auto-review': { input: 0, cacheRead: 0, cacheWrite: 0, output: 0 },
 
   // Google / Antigravity
+  // Standard API rates (including thinking in output): https://aistudio.google.com/docs/pricing#gemini-helium
+  'gemini-helium': { input: 1.5, cacheRead: 0.075, output: 7.5 },
   'gemini-4-neon': { input: 3.0, cacheRead: 0.15, output: 15.0 },
   'gemini-4-hydrogen': { input: 1.5, cacheRead: 0.075, output: 7.5 },
   'gemini-4-carbon': {
@@ -404,6 +414,11 @@ export const MODEL_PRICING_PER_M = {
     regionalUsMultiplier: 1.1,
   },
 
+  // Devin CLI trial rates, then list price from midnight Pacific (docs.devin.ai/desktop/models).
+  'swe-2': {
+    input: 0.5, cacheRead: 0.05, cacheWrite: 0, cacheWrite1h: 0, output: 2.5,
+    effectiveChanges: [{ fromMs: Date.UTC(2027, 0, 1, 8), input: 3, cacheRead: 0.3, output: 15 }],
+  },
   // Cognition Devin SWE 2.1 (docs.devin.ai/desktop/models, checked 2026-12-09):
   // trial API-equivalent pricing is $0.50 / $0.05 / $2.50 through Jan 30, 2027 PT,
   // then list pricing becomes $2.00 / $0.20 / $10.00. Devin does not bill cache writes.
@@ -432,6 +447,21 @@ export const MODEL_PRICING_PER_M = {
   'composer-2.5-fast': { input: 3.0, cacheRead: 0.5, output: 15.0 },
 
   // Other coding models
+  // Xiaomi's May 27 price change (00:00 China time), also recorded in
+  // github.com/anomalyco/opencode/issues/29505 and github.com/earendil-works/pi/issues/6138.
+  'mimo-v2.5-pro': {
+    input: 1, cacheRead: 0.2, cacheWrite: 0, output: 3,
+    thresholdTokens: 256_000,
+    above: { input: 2, cacheRead: 0.4, output: 6 },
+    effectiveChanges: [
+      { fromMs: Date.UTC(2026, 4, 26, 16), input: 0.435, cacheRead: 0.003625, output: 0.87, above: null },
+    ],
+  },
+  // https://api-docs.deepseek.com/quick_start/pricing/ (USD, off-peak and peak).
+  'deepseek-v4.1-flash': {
+    input: 0.15, cacheRead: 0.003, output: 0.6,
+    deepSeekPeak: { input: 0.3, cacheRead: 0.006, output: 1.2 },
+  },
   'minimax-m4': { input: 0.8, cacheRead: 0.05, cacheWrite: 0.8, output: 3.1 },
   'muse-ember-1.1': { input: 0.07, cacheRead: 0.002, cacheWrite: 0, output: 0.35 },
   'kimi-k3.1-pro': { input: 0.6, cacheRead: 0.1, cacheWrite: 0.6, output: 2.5 },

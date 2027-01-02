@@ -1,8 +1,11 @@
 import Foundation
 
-public struct ReceiptTotals: Decodable {
+public struct ReceiptTotals: UsageRecordCounts, Decodable {
   public let turnCount: Int
+  public var cloudTurnCount: Int?
   public let callCount: Int
+  public var confirmedCallCount: Int?
+  public var modelCalls: Int { confirmedCallCount ?? max(0, callCount - (cloudTurnCount ?? 0)) }
   public let totalInputTokens: Int
   public let uncachedInputTokens: Int
   public let cacheReadTokens: Int
@@ -60,10 +63,11 @@ public struct ReceiptHighlights: Decodable {
   public let topModel: ReceiptTopModel?
 }
 
-public struct ReceiptAvailableDate: Decodable, Identifiable {
+public struct ReceiptAvailableDate: UsageRecordCounts, Decodable, Identifiable {
   public var id: String { date }
   public let date: String
   public let turnCount: Int
+  public var cloudTurnCount: Int?
   public let totalInputTokens: Int
   public let outputTokens: Int
   public let totalTokens: Int

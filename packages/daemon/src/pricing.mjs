@@ -1,7 +1,7 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { MODEL_PRICING_PER_M, PRICING_DATA_SOURCE, PRICING_DATA_VERSION } from './pricing-data.mjs';
+import { CURSOR_CUA_OCT_2026, MODEL_PRICING_PER_M, PRICING_DATA_SOURCE, PRICING_DATA_VERSION } from './pricing-data.mjs';
 import { getFeedPricingTable, getFeedMeta } from './pricing-feed.mjs';
 
 
@@ -48,6 +48,10 @@ const MODEL_ALIASES = {
   'gemini-3-flash-agent-b': 'gemini-3.5-flash',
   'gemini-3-flash-c': 'gemini-3-flash-preview',
   'gemini-3-flash': 'gemini-3-flash-preview',
+  // Antigravity reports Helium under a versioned name. Its Neon-S and Neon responses
+  // share the same Neon model identifier. Match these exact variants, not arbitrary suffixes.
+  'gemini-4-helium': 'gemini-helium',
+  'gemini-4-neon-s': 'gemini-4-neon',
   // Orchestrator mode (antigravity.google/docs/models#orchestrator): planner steps report the
   // orchestrator id, executor steps report gemini-flash-worker-agy, which is Gemini 4 Hydrogen
   // (google-antigravity/antigravity-cli#1710). g1-pro is "Orchestrator (Argon)"; the plain id is the
@@ -60,6 +64,9 @@ const MODEL_ALIASES = {
   'claude-sonnet-3.7': 'claude-3.7-sonnet',
   'claude-sonnet-3.5': 'claude-3.5-sonnet',
   'claude-haiku-3.5': 'claude-3.5-haiku',
+  'deepseek-v4.1-flash-ioa': 'deepseek-v4.1-flash',
+  'deepseek-v4.1-flash-1017': 'deepseek-v4.1-flash',
+  'deepseek-v4.1-flash-1214': 'deepseek-v4.1-flash',
 };
 
 // Per-call prompt-size bands, bounded at every published long-context threshold (100K, 200K,
@@ -112,6 +119,25 @@ function normalizeBucketModel(raw) {
   return trimmed;
 }
 
+// DeepSeek uses UTC hours, Mon-Fri excluding Chinese public holidays. At those
+// hours the calendar date in China and UTC is the same. State Council notices
+// 国办发明电〔2025〕7号 and 国务院办公厅 2026-11-05 cover 2026 and 2027.
+const CHINA_HOLIDAYS = [
+  [20260101, 20260103], [20260215, 20260223], [20260404, 20260406], [20260501, 20260505],
+  [20260619, 20260621], [20260925, 20260927], [20261001, 20261007],
+  [20270101, 20270103], [20270205, 20270213], [20270403, 20270405], [20270501, 20270505],
+  [20270609, 20270609], [20270915, 20270915], [20271001, 20271007],
+];
+
+function isDeepSeekPeak(ms) {
+  const d = new Date(ms);
+  const h = d.getUTCHours();
+  if (!((h >= 1 && h < 4) || (h >= 6 && h < 10))) return false;
+  if (d.getUTCDay() === 0 || d.getUTCDay() === 6) return false;
+  const day = d.getUTCFullYear() * 10000 + (d.getUTCMonth() + 1) * 100 + d.getUTCDate();
+  return !CHINA_HOLIDAYS.some(([start, end]) => day >= start && day <= end);
+}
+
 export function accumulateUsageBucket(bucketMap, call) {
   if (!(bucketMap instanceof Map) || !call || typeof call !== 'object') return;
   const u = toNonNegIntVal(call.uncachedInput);
@@ -128,7 +154,10 @@ export function accumulateUsageBucket(bucketMap, call) {
   const geo = normalizeInferenceGeo(call.inferenceGeo);
   const ms = toNonNegIntVal(call.activeMs);
   const so = toNonNegIntVal(call.timedOutput);
-  const key = `${m || ''}\0${st || ''}\0${geo || ''}\0${b}`;
+  // A single turn can cross a tariff boundary. Keep only its price band, not the timestamp.
+  const peak = Number.isFinite(call.requestAtMs) && resolveModelPricing(m)?.deepSeekPeak
+    ? isDeepSeekPeak(call.requestAtMs) : null;
+  const key = `${m || ''}\0${st || ''}\0${geo || ''}\0${b}\0${peak ?? ''}`;
 
   let bkt = bucketMap.get(key);
   if (!bkt) {
@@ -136,6 +165,7 @@ export function accumulateUsageBucket(bucketMap, call) {
       ...(m ? { m } : {}),
       ...(st ? { st } : {}),
       ...(geo ? { geo } : {}),
+      ...(peak !== null ? { peak } : {}),
       b,
       c: 0,
       in: 0,
@@ -210,6 +240,7 @@ export function sanitizeUsageBuckets(raw) {
       ...(m ? { m } : {}),
       ...(st ? { st } : {}),
       ...(geo ? { geo } : {}),
+      ...(typeof item.peak === 'boolean' ? { peak: item.peak } : {}),
       b,
       c,
       in: totalIn,
@@ -457,7 +488,10 @@ export function resolveModelPricing(model, customRates = null) {
   return meta ? meta.rate : null;
 }
 
-function applyEffectiveSchedule(base, completedAtMs) {
+function applyEffectiveSchedule(base, completedAtMs, peak = null) {
+  if (base?.deepSeekPeak && (peak ?? isDeepSeekPeak(completedAtMs))) {
+    return { ...base, ...base.deepSeekPeak };
+  }
   if (
     !base ||
     !Array.isArray(base.effectiveChanges) ||
@@ -571,7 +605,7 @@ export function estimateTurnCost(turn, customRates = null) {
       }
       pricedBuckets += 1;
 
-      const base = applyEffectiveSchedule(meta.rate, turn?.completedAtMs);
+      const base = applyEffectiveSchedule(meta.rate, turn?.completedAtMs, bkt.peak);
       const bktCalls = Math.max(1, Number(bkt.c) || 1);
       const avgContextTokens = bkt.in / bktCalls;
       const useLongTier =
@@ -628,7 +662,13 @@ export function estimateTurnCost(turn, customRates = null) {
     };
   }
 
-  const meta = resolveModelPricingMeta(turn?.model, customRates);
+  let meta = resolveModelPricingMeta(turn?.model, customRates);
+  if (
+    !meta && explicitCost === null && turn?.host === 'cursor-cloud' && turn.model === 'grok-bot-cua' &&
+    turn.completedAtMs >= CURSOR_CUA_OCT_2026.fromMs && turn.completedAtMs < CURSOR_CUA_OCT_2026.untilMs
+  ) {
+    meta = CURSOR_CUA_OCT_2026;
+  }
   if (!meta) {
     return {
       priced: explicitCost !== null,

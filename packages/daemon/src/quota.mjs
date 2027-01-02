@@ -13,6 +13,7 @@ import {
   inspectAntigravityLanguageServers,
   readActiveAntigravityEmail,
 } from './adapters/antigravity.mjs';
+import { antigravityQuotaWindows, readManagerQuotaAccounts } from './antigravity-quota.mjs';
 import { readDaemonToken } from './auth.mjs';
 import {
   getProxyState,
@@ -659,68 +660,7 @@ export async function fetchAntigravityQuota(
             if (qRes.status === 200) {
               const qJson = JSON.parse(qRes.body);
               const groups = qJson?.response?.groups || qJson?.groups || [];
-              const bucketMap = new Map();
-              for (const g of groups) {
-                for (const b of g.buckets || []) {
-                  if (!b || b.disabled) continue;
-                  const hasFrac =
-                    typeof b.remainingFraction === 'number' && Number.isFinite(b.remainingFraction);
-                  const hasResetTime = typeof b.resetTime === 'string' && b.resetTime.trim().length > 0;
-                  if (!hasFrac && !hasResetTime) continue;
-                  const normalizedBucket = hasFrac ? b : { ...b, remainingFraction: 0 };
-                  bucketMap.set(normalizedBucket.bucketId || normalizedBucket.id, normalizedBucket);
-                }
-              }
-
-              const addBucket = (
-                bucketId,
-                id,
-                title,
-                defaultSecs,
-                { group = null, windowKind = null } = {}
-              ) => {
-                const b = bucketMap.get(bucketId);
-                if (!b) return null;
-                const wSec = b.window === 'weekly' ? 604800 : b.window === '5h' ? 18000 : defaultSecs;
-                return computeQuotaWindow({
-                  id,
-                  title,
-                  remainingPct: b.remainingFraction * 100,
-                  windowSeconds: wSec,
-                  resetAtMs: parseIsoMs(b.resetTime),
-                  nowMs,
-                  group,
-                  windowKind,
-                });
-              };
-
-              const g5h = addBucket('gemini-5h', 'ag-gemini-5h', 'Gemini 会话', 18000, {
-                group: 'Gemini',
-                windowKind: '5h',
-              });
-              if (g5h) quotaWindows.push(g5h);
-              const gWk = addBucket('gemini-weekly', 'ag-gemini-weekly', 'Gemini 每周', 604800, {
-                group: 'Gemini',
-                windowKind: 'weekly',
-              });
-              if (gWk) quotaWindows.push(gWk);
-
-              const p5h = addBucket('3p-5h', 'ag-claude-gpt-5h', 'Claude / GPT 会话', 18000, {
-                group: 'Claude / GPT',
-                windowKind: '5h',
-              });
-              if (p5h) quotaWindows.push(p5h);
-              const pWk = addBucket('3p-weekly', 'ag-claude-gpt-weekly', 'Claude / GPT 每周', 604800, {
-                group: 'Claude / GPT',
-                windowKind: 'weekly',
-              });
-              if (pWk) quotaWindows.push(pWk);
-
-              const argon = addBucket('gemini-argon-wtu-weekly', 'ag-argon-weekly', 'Gemini 4 Argon', 604800, {
-                group: 'Gemini 4 Argon',
-                windowKind: 'weekly',
-              });
-              if (argon) quotaWindows.push(argon);
+              quotaWindows = antigravityQuotaWindows(groups, nowMs);
             }
           } catch {}
 
@@ -1044,7 +984,9 @@ export async function fetchDevinQuota(
         return {
           accountEmail: typeof cached.plan.accountIdentityText === 'string' ? cached.plan.accountIdentityText : null,
           planTitle: cached.plan.planName || null,
-          quotaWindows: cached.windows,
+          // This is the desktop client's stored plan, not a new quota reading.
+          source: 'client-cache',
+          quotaWindows: cached.windows.map(window => ({ ...window, clientCache: true })),
           resetCreditsText: null,
           quotaHint: servers.length === 0 ? '显示 Devin 客户端缓存的额度 · 打开客户端后自动刷新' : '显示 Devin 客户端缓存的额度',
           _ok: true,
@@ -2826,6 +2768,24 @@ export function fetchCodeBuddyQuota() {
   }
 }
 
+// Preserve the legacy subtitle while letting the menu format every percentage in its selected mode.
+function overviewWindow(id, title, primary, others = []) {
+  const { group, windowKind, ...base } = primary;
+  const secondaryQuotas = others.filter(Boolean).map((w) => ({
+    title: w.windowKind === 'weekly' ? '每周' : w.title,
+    remainingPct: w.remainingPct,
+    resetAtMs: w.resetAtMs,
+  }));
+  const subtitle = [
+    primary.subtitle,
+    ...secondaryQuotas.map((w) => `${w.title} ${Math.round(w.remainingPct * 10) / 10}%`),
+  ].filter(Boolean).join(' · ');
+  return {
+    ...base, id, title, sourceWindowId: primary.id, sourceWindowKind: windowKind,
+    secondaryQuotas, subtitle: subtitle || null,
+  };
+}
+
 export function assembleAllQuotas(raw, enabledTools = null) {
   const isEnabled = (k) => !enabledTools || enabledTools[k] !== false;
   const emptySnap = { accountEmail: null, planTitle: null, quotaWindows: [], resetCreditsText: null };
@@ -2837,112 +2797,43 @@ export function assembleAllQuotas(raw, enabledTools = null) {
   const devin = raw?.devin || emptySnap;
 
   const overviewWindows = [];
-  if (isEnabled('codex') && !codex.stale && codex.quotaWindows.length > 0) {
-    const cPrimary = codex.quotaWindows[0];
-    const cSecondary = codex.quotaWindows[1];
-    const { group: _cg, windowKind: _cwk, ...baseCodex } = cPrimary;
-    overviewWindows.push({
-      ...baseCodex,
-      id: 'overview-codex',
-      title: `Codex ${cPrimary.title}`,
-      subtitle: cPrimary.subtitle
-        ? `${cPrimary.subtitle}${cSecondary ? ` · ${cSecondary.title} ${Math.round(cSecondary.remainingPct)}%` : ''}`
-        : cSecondary
-          ? `${cSecondary.title}剩余 ${Math.round(cSecondary.remainingPct)}%`
-          : null,
-    });
+  if (isEnabled('codex') && !codex.stale && !codex.primaryExpired && codex.quotaWindows.length > 0) {
+    const [primary, ...others] = codex.quotaWindows;
+    overviewWindows.push(overviewWindow('overview-codex', `Codex ${primary.title}`, primary, others));
   }
-  if (isEnabled('claude') && !claude.stale && claude.quotaWindows.length > 0) {
-    const clPrimary = claude.quotaWindows.find((w) => w.id === 'claude-5h') || claude.quotaWindows[0];
-    const clSecondary = claude.quotaWindows.find((w) => w.id === 'claude-weekly' && w.id !== clPrimary.id);
-    const { group: _clg, windowKind: _clwk, ...baseClaude } = clPrimary;
-    const clSub = [clPrimary.subtitle, clSecondary ? `每周 ${Math.round(clSecondary.remainingPct)}%` : null]
-      .filter(Boolean)
-      .join(' · ');
-    overviewWindows.push({
-      ...baseClaude,
-      id: 'overview-claude',
-      title: 'Claude',
-      subtitle: clSub || null,
-    });
+  if (isEnabled('claude') && !claude.stale && !claude.primaryExpired && claude.quotaWindows.length > 0) {
+    const primary = claude.quotaWindows.find((w) => w.id === 'claude-5h') || claude.quotaWindows[0];
+    const weekly = claude.quotaWindows.find((w) => w.id === 'claude-weekly' && w.id !== primary.id);
+    overviewWindows.push(overviewWindow('overview-claude', 'Claude', primary, [weekly]));
   }
-  if (isEnabled('cursor') && !cursor.stale && cursor.quotaWindows.length > 0) {
-    const curWin = cursor.quotaWindows[0];
-    const extraSubs = cursor.quotaWindows
-      .slice(1)
-      .map((w) => `${w.title} ${Math.round(w.remainingPct)}%`);
-    const curSub = [curWin.subtitle, ...extraSubs].filter(Boolean).join(' · ');
-    const { group: _curg, windowKind: _curwk, ...baseCursor } = curWin;
-    overviewWindows.push({
-      ...baseCursor,
-      id: 'overview-cursor',
-      title: cursor.quotaWindows.length > 1 ? 'Cursor 模型' : 'Cursor',
-      subtitle: curSub || null,
-    });
+  if (isEnabled('cursor') && !cursor.stale && !cursor.primaryExpired && cursor.quotaWindows.length > 0) {
+    const [primary, ...others] = cursor.quotaWindows;
+    overviewWindows.push(overviewWindow('overview-cursor', others.length ? 'Cursor 模型' : 'Cursor', primary, others));
   }
-  if (isEnabled('devin') && !devin.stale && devin.quotaWindows.length > 0) {
-    const dDaily = devin.quotaWindows.find((w) => w.id === 'devin-daily') || devin.quotaWindows[0];
-    const dWeekly = devin.quotaWindows.find((w) => w.id === 'devin-weekly' && w.id !== dDaily.id);
-    const { group: _dg, windowKind: _dwk, ...baseDevin } = dDaily;
-    const dSub = [dDaily.subtitle, dWeekly ? `每周 ${Math.round(dWeekly.remainingPct)}%` : null]
-      .filter(Boolean)
-      .join(' · ');
-    overviewWindows.push({
-      ...baseDevin,
-      id: 'overview-devin',
-      title: 'Devin',
-      subtitle: dSub || null,
-    });
+  if (isEnabled('devin') && !devin.stale && !devin.primaryExpired && devin.quotaWindows.length > 0) {
+    const primary = devin.quotaWindows.find((w) => w.id === 'devin-daily') || devin.quotaWindows[0];
+    const weekly = devin.quotaWindows.find((w) => w.id === 'devin-weekly' && w.id !== primary.id);
+    overviewWindows.push(overviewWindow('overview-devin', 'Devin', primary, [weekly]));
   }
   if (isEnabled('antigravity') && !antigravity.stale) {
     const agAccounts = Array.isArray(antigravity.accounts) && antigravity.accounts.length > 0
       ? antigravity.accounts.filter((a) => !a.stale && Array.isArray(a.quotaWindows) && a.quotaWindows.length > 0)
       : [];
+    const addAccount = (windows, id, title) => {
+      const primary = windows.find((w) => w.id === 'ag-gemini-5h') || windows[0];
+      const weekly = windows.find((w) => w.id === 'ag-gemini-weekly' && w.id !== primary.id) ||
+        (primary.windowKind === '5h' && windows.find(
+          (w) => w.group && w.group === primary.group && w.windowKind === 'weekly'
+        ));
+      overviewWindows.push(overviewWindow(id, title, primary, [weekly]));
+    };
     if (agAccounts.length > 1) {
       agAccounts.slice(0, 4).forEach((acc, idx) => {
-        const g5h =
-          acc.quotaWindows.find((w) => w.id === 'ag-gemini-5h') ||
-          acc.quotaWindows[0];
-        const gWk =
-          acc.quotaWindows.find((w) => w.id === 'ag-gemini-weekly' && w.id !== g5h.id) ||
-          (g5h.windowKind === '5h'
-            ? acc.quotaWindows.find(
-                (w) => w.id !== g5h.id && w.group && w.group === g5h.group && w.windowKind === 'weekly'
-              )
-            : null);
-        const agSub = [g5h.subtitle, gWk ? `每周 ${Math.round(gWk.remainingPct)}%` : null]
-          .filter(Boolean)
-          .join(' · ');
-        const { group: _agg, windowKind: _agwk, ...baseAg } = g5h;
         const shortAcc = acc.label || (acc.accountEmail ? acc.accountEmail.split('@')[0] : `#${idx + 1}`);
-        overviewWindows.push({
-          ...baseAg,
-          id: `overview-antigravity-${idx}`,
-          title: `Antigravity (${shortAcc})`,
-          subtitle: agSub || null,
-        });
+        addAccount(acc.quotaWindows, `overview-antigravity-${idx}`, `Antigravity (${shortAcc})`);
       });
     } else if (antigravity.quotaWindows.length > 0) {
-      const g5h =
-        antigravity.quotaWindows.find((w) => w.id === 'ag-gemini-5h') ||
-        antigravity.quotaWindows[0];
-      const gWk =
-        antigravity.quotaWindows.find((w) => w.id === 'ag-gemini-weekly' && w.id !== g5h.id) ||
-        (g5h.windowKind === '5h'
-          ? antigravity.quotaWindows.find(
-              (w) => w.id !== g5h.id && w.group && w.group === g5h.group && w.windowKind === 'weekly'
-            )
-          : null);
-      const agSub = [g5h.subtitle, gWk ? `每周 ${Math.round(gWk.remainingPct)}%` : null]
-        .filter(Boolean)
-        .join(' · ');
-      const { group: _agg, windowKind: _agwk, ...baseAg } = g5h;
-      overviewWindows.push({
-        ...baseAg,
-        id: 'overview-antigravity',
-        title: 'Antigravity',
-        subtitle: agSub || null,
-      });
+      addAccount(antigravity.quotaWindows, 'overview-antigravity', 'Antigravity');
     }
   }
 
@@ -2956,14 +2847,10 @@ export function assembleAllQuotas(raw, enabledTools = null) {
       ? snap.accounts.filter((a, idx) => idx > 0 && !a.stale && Array.isArray(a.quotaWindows) && a.quotaWindows.length > 0)
       : [];
     extraAccs.slice(0, 3).forEach((acc, idx) => {
-      const w = acc.quotaWindows[0];
-      const { group: _g, windowKind: _wk, ...baseW } = w;
       const shortAcc = acc.label || (acc.accountEmail ? acc.accountEmail.split('@')[0] : `#${idx + 2}`);
-      overviewWindows.push({
-        ...baseW,
-        id: `overview-${toolKey}-acc-${idx + 1}`,
-        title: `${labelPrefix} (${shortAcc})`,
-      });
+      overviewWindows.push(overviewWindow(
+        `overview-${toolKey}-acc-${idx + 1}`, `${labelPrefix} (${shortAcc})`, acc.quotaWindows[0]
+      ));
     });
   }
 
@@ -3026,6 +2913,27 @@ function reconcileWithStaleGrace(toolKey, fresh, nowMs, cookieKey = '') {
   return fresh;
 }
 
+// Manager snapshots supplement identified RPC accounts. They must not create
+// active sessions, contribute to alerts or replace a working live reading.
+function withManagerAccounts(snapshot, managed) {
+  if (!managed.length) return snapshot;
+  const accounts = new Map((snapshot.accounts || []).map(a => [a.id, a]));
+  for (const account of managed) {
+    const existing = accounts.get(account.id);
+    if (existing?.quotaWindows?.length && (!existing.stale || existing.fetchedAtMs >= account.fetchedAtMs)) continue;
+    accounts.set(account.id, account);
+  }
+  const combined = [...accounts.values()];
+  if (!snapshot.quotaWindows?.length && combined.every(a => a.stale)) {
+    return {
+      ...snapshot, accounts: combined, stale: true,
+      fetchedAtMs: Math.max(...combined.map(a => a.fetchedAtMs)),
+      quotaHint: '显示上次查询的账号额度',
+    };
+  }
+  return { ...snapshot, accounts: combined };
+}
+
 export async function getAllQuotas(
   nowMs = Date.now(),
   {
@@ -3081,12 +2989,22 @@ export async function getAllQuotas(
         ? Math.min(cachedTtlMs, customTtl)
         : customTtl
       : cachedTtlMs;
+  // Manager is a local snapshot, independent of the network poll. A cold-start miss
+  // must not hide subsequent account updates for the entire provider cache TTL.
+  const readManager = _fetchers ? _fetchers.antigravityManager : readManagerQuotaAccounts;
+  const managed = isEnabled('antigravity') && readManager ? readManager(nowMs, forceRefresh) : [];
+  const present = async (raw) => {
+    const accounts = await managed;
+    return assembleAllQuotas(accounts.length
+      ? { ...raw, antigravity: withManagerAccounts(raw.antigravity, accounts) }
+      : raw, enabledTools);
+  };
   if (!forceRefresh && cachedResult && cachedCacheKey === cacheKey && nowMs - cachedAtMs < effectiveTtlMs) {
-    return assembleAllQuotas(cachedResult, enabledTools);
+    return present(cachedResult);
   }
   if (!forceRefresh && inflightPromise && inflightCacheKey === cacheKey) {
     const raw = await inflightPromise;
-    return assembleAllQuotas(raw, enabledTools);
+    return present(raw);
   }
 
   const reqCacheKey = cacheKey;
@@ -3242,5 +3160,5 @@ export async function getAllQuotas(
 
   inflightPromise = p;
   const raw = await p;
-  return assembleAllQuotas(raw, enabledTools);
+  return present(raw);
 }

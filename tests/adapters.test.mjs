@@ -313,6 +313,43 @@ test('Antigravity parser handles USER_INPUT turn grouping + RPC pure streaming T
   assert.equal(t.tpsMethod, 'streaming_decode');
 });
 
+test('CodeBuddy uses versioned MiMo IDs and recovers a request-only model without pricing blind routes', () => {
+  const root = mkdtempSync(join(tmpdir(), 'atm-codebuddy-price-'));
+  try {
+    mkdirSync(join(root, 'messages'));
+    const write = (id, role, extra) => writeFileSync(join(root, 'messages', id + '.json'), JSON.stringify({ role, extra }));
+    write('u', 'user', { modelName: 'Claude-Opus-4.8' });
+    write('a', 'assistant', { modelName: '小米 MiMo', modelId: 'mimo-v2.5-pro' });
+    write('b', 'user', { modelName: '测试模型A', modelId: 'blind-model-a' });
+    write('c', 'assistant', { modelName: 'Auto', modelId: 'auto' });
+    const requests = [['u', 'a'], ['u'], ['b'], ['u', 'c']].map((messages, id) => ({
+      id, messages, state: 'complete', startedAt: Date.UTC(2026, 4, 27), usage: { inputTokens: 100000, outputTokens: 1000 },
+    }));
+    writeFileSync(join(root, 'index.json'), JSON.stringify({ requests }));
+    const turns = parseCodeBuddyIdeSessionDir(root);
+    assert.deepEqual(turns.map(t => t.model), ['mimo-v2.5-pro', 'Claude-Opus-4.8', '测试模型A', 'Auto']);
+    assert.deepEqual(turns.map(t => estimateTurnCost(t).costUsd), [0.04437, 0.525, null, null]);
+    assert.equal(estimateTurnCost({ ...turns[0], completedAtMs: Date.UTC(2026, 4, 26) }).costUsd, 0.103);
+    assert.equal(resolveModelPricing('小米 MiMo'), null);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('Historical Cursor CUA rates are confined to missing cloud invoices in the verified period', () => {
+  const turn = {
+    model: 'grok-bot-cua', host: 'cursor-cloud', completedAtMs: Date.UTC(2026, 9, 7),
+    uncachedInputTokens: 1000, cacheReadTokens: 10000, cacheWriteTokens: 200, outputTokens: 100,
+  };
+  assert.equal(estimateTurnCost(turn).costUsd, 0.00057);
+  for (const explicitCostUsd of [0, 1.234]) {
+    assert.equal(estimateTurnCost({ ...turn, explicitCostUsd }).costUsd, explicitCostUsd);
+  }
+  for (const change of [{ host: 'cursor-ide' }, { model: 'grok-bot-default' }, { completedAtMs: Date.UTC(2026, 10, 1) }]) {
+    assert.equal(estimateTurnCost({ ...turn, ...change }).priced, false);
+  }
+});
+
 test('CodeBuddy IDE dir & CLI JSONL parsers extract statsSnapshot and workspace MD5', () => {
   const dir = mkdtempSync(join(tmpdir(), 'cb-ide-'));
   try {

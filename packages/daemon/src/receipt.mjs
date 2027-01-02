@@ -254,8 +254,9 @@ export function renderReceiptAscii(
     usesTokens ? '          按本地采集统计 · 非 API 计费' : '             按 API 价格折算 · 非发票',
     hr,
     padRow('连续使用', `${receipt.streakDays || 0} 天`, W),
-    padRow('请求数', fmtCommaNumber(totals.callCount || 0), W),
-    padRow('对话轮次', `${fmtCommaNumber(totals.turnCount || 0)} 轮`, W),
+    padRow('请求数', fmtCommaNumber(totals.confirmedCallCount ?? totals.callCount ?? 0), W),
+    ...(totals.cloudTurnCount ? [padRow('云端账单', fmtCommaNumber(totals.cloudTurnCount), W)] : []),
+    padRow('对话轮次', `${fmtCommaNumber(totals.conversationTurnCount ?? totals.turnCount ?? 0)} 轮`, W),
     padRow(
       '对比日均',
       typeof receipt.vsDailyAvgRatio === 'number' && Number.isFinite(receipt.vsDailyAvgRatio)
@@ -499,8 +500,9 @@ export function renderReceiptSvg(
   y += 22;
   const statsRows = [
     ['连续使用', `${receipt.streakDays || 0} 天`],
-    ['请求数', fmtCommaNumber(totals.callCount || 0)],
-    ['对话轮次', `${fmtCommaNumber(totals.turnCount || 0)}`],
+    ['请求数', fmtCommaNumber(totals.confirmedCallCount ?? totals.callCount ?? 0)],
+    ...(totals.cloudTurnCount ? [['云端账单', fmtCommaNumber(totals.cloudTurnCount)]] : []),
+    ['对话轮次', `${fmtCommaNumber(totals.conversationTurnCount ?? totals.turnCount ?? 0)}`],
     [
       '对比日均',
       typeof receipt.vsDailyAvgRatio === 'number' && Number.isFinite(receipt.vsDailyAvgRatio)

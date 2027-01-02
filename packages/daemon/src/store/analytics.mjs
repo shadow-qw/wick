@@ -4,16 +4,39 @@ import {
   toLocalDateKey,
 } from './helpers.mjs';
 
+// Keep endpoints and extrema of each time bucket. Cycles are computed from
+// every valid observation before reducing the chart payload.
+function sampleHistory(points, budget) {
+  if (points.length <= budget) return points;
+  const first = points[0], last = points.at(-1);
+  const width = Math.max(1, (last.capturedAtMs - first.capturedAtMs) / Math.floor((budget - 2) / 2));
+  const keep = new Set([first, last]);
+  let bucket = -1, low, high;
+  for (const pt of points) {
+    const key = Math.floor((pt.capturedAtMs - first.capturedAtMs) / width);
+    if (key !== bucket) {
+      if (low) { keep.add(low); keep.add(high); }
+      bucket = key;
+      low = high = pt;
+    }
+    if (pt.remainingPct < low.remainingPct) low = pt;
+    if (pt.remainingPct > high.remainingPct) high = pt;
+  }
+  keep.add(low);
+  keep.add(high);
+  return points.filter(p => keep.has(p));
+}
+
 export function queryQuotaHistory(
   db,
-  { tool, accountKey = null, windowId = null, hours = 168, limit = 1500, nowMs = Date.now() } = {}
+  { tool, accountKey = null, windowId = null, hours = 168, limit = null, nowMs = Date.now() } = {}
 ) {
   if (!tool) return { tool: null, accountKey: null, hours, series: [], cycles: [] };
   const safeHours = Math.min(24 * 90, Math.max(1, Number(hours) || 168));
   const safeLimit = Math.min(5000, Math.max(10, Math.trunc(Number(limit) || 1500)));
   const sinceMs = Math.round(nowMs - safeHours * 3600_000);
-  const clauses = ['tool = ?', 'captured_at_ms >= ?'];
-  const params = [String(tool), sinceMs];
+  const clauses = ['tool = ?', 'captured_at_ms BETWEEN ? AND ?', '(reset_at_ms IS NULL OR reset_at_ms > captured_at_ms)'];
+  const params = [String(tool), sinceMs, nowMs];
   // Old process snapshots cannot be assigned to any real account.
   if (tool === 'antigravity') {
     clauses.push("account_key NOT LIKE 'pid:%' AND account_key NOT LIKE 'root:%' AND account_key != 'default'");
@@ -35,7 +58,9 @@ export function queryQuotaHistory(
        ORDER BY captured_at_ms DESC, id DESC
        LIMIT ?`
     )
-    .all(...params, safeLimit).reverse();
+    // Explicit limits keep the existing most-recent-N API. Chart queries
+    // read the whole requested range instead of truncating it globally.
+    .all(...params, limit == null ? -1 : safeLimit).reverse();
 
   const seriesMap = new Map();
   const cycleMap = new Map();
@@ -80,6 +105,10 @@ export function queryQuotaHistory(
     c.pointCount += 1;
   }
 
+  if (limit == null) {
+    const budget = Math.max(64, Math.floor(safeLimit / Math.max(1, seriesMap.size)));
+    for (const series of seriesMap.values()) series.points = sampleHistory(series.points, budget);
+  }
   return {
     tool: String(tool),
     accountKey: accountKey || null,
@@ -162,6 +191,7 @@ export function querySessionTurns(
     turns: timeline,
     summary: {
       turnCount: timeline.length,
+      cloudTurnCount: rows.filter(r => r.host === 'cursor-cloud').length,
       ttlDropCount,
       peakInputTokens,
       totalCostUsd: Number(cumulativeCostUsd.toFixed(6)),
@@ -229,7 +259,7 @@ export function queryAnalytics(
 
     const end = Number(r.completed_at_ms) || 0;
     if (end <= 0) continue;
-    hourly[new Date(end).getHours()].turnCount += 1;
+    if (r.host !== 'cursor-cloud') hourly[new Date(end).getHours()].turnCount += 1;
     // Cloud billing rows carry usage but no reliable work intervals.
     if (r.host === 'cursor-cloud') {
       cloudTurnCount++;
@@ -300,6 +330,7 @@ export function queryAnalytics(
     days: resolvedDays,
     tool: tool && tool !== 'all' ? String(tool) : null,
     turnCount: rows.length,
+    conversationTurnCount: rows.length - cloudTurnCount,
     cloudTurnCount,
     activeMinutes,
     activeHours,
@@ -348,6 +379,8 @@ export function queryExportRows(
         `SELECT turn_uid AS turnUid, tool, host, account_id AS accountId, session_id AS sessionId,
                 turn_id AS turnId, model, workspace_path AS workspacePath,
                 completed_at_ms AS completedAtMs, local_day AS localDay,
+                CASE WHEN host='cursor-cloud' THEN 'bill' ELSE 'turn' END AS recordType,
+                CASE WHEN host='cursor-cloud' THEN 0 ELSE call_count END AS confirmedCallCount,
                 call_count AS callCount, total_input_tokens AS totalInputTokens,
                 cache_read_tokens AS cacheReadTokens, cache_write_tokens AS cacheWriteTokens,
                 output_tokens AS outputTokens, thinking_tokens AS thinkingTokens,
@@ -377,6 +410,9 @@ export function queryExportRows(
                 MAX(workspace_path) AS workspacePath,
                 MAX(model) AS model,
                 COUNT(*) AS turnCount,
+                SUM(host='cursor-cloud') AS cloudTurnCount,
+                SUM(host!='cursor-cloud') AS conversationTurnCount,
+                SUM(CASE WHEN host!='cursor-cloud' THEN call_count ELSE 0 END) AS confirmedCallCount,
                 SUM(call_count) AS callCount,
                 SUM(total_input_tokens) AS totalInputTokens,
                 SUM(cache_read_tokens) AS cacheReadTokens,
@@ -411,6 +447,9 @@ export function queryExportRows(
     .prepare(
       `SELECT local_day AS date,
               SUM(turn_count) AS turnCount,
+              SUM(cloud_count) AS cloudTurnCount,
+              SUM(turn_count-cloud_count) AS conversationTurnCount,
+              SUM(call_count-cloud_count) AS confirmedCallCount,
               SUM(call_count) AS callCount,
               SUM(total_input_tokens) AS totalInputTokens,
               SUM(cache_read_tokens) AS cacheReadTokens,

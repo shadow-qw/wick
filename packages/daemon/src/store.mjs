@@ -1,3 +1,4 @@
+import { cursorBilling } from './store/cursor-billing.mjs';
 import { existsSync, mkdirSync, statSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -162,11 +163,7 @@ export class TurnStore {
         local_day = excluded.local_day
     `);
 
-    this.cursorCloudBySessionStmt = this.db.prepare(
-      `SELECT turn_uid, completed_at_ms, total_input_tokens, output_tokens, explicit_cost_usd
-       FROM turns
-       WHERE tool = 'cursor' AND host = 'cursor-cloud' AND session_id = ?`
-    );
+    this.reconcileCursor = cursorBilling(this.db);
     this.hasUnmaterializedStmt = this.db.prepare(
       `SELECT 1 FROM turns WHERE local_day = '' LIMIT 1`
     );
@@ -596,7 +593,7 @@ export class TurnStore {
         this.db.exec(`
           INSERT INTO daily_rollup (
             local_day, tool, model, workspace_path,
-            turn_count, call_count, total_input_tokens, uncached_input_tokens,
+            turn_count, cloud_count, call_count, total_input_tokens, uncached_input_tokens,
             cache_read_tokens, cache_write_tokens, output_tokens, thinking_tokens,
             tps_output_sum, tps_duration_sec_sum, cost_usd_sum, savings_usd_sum,
             priced_turn_count, unpriced_turn_count
@@ -607,6 +604,7 @@ export class TurnStore {
             COALESCE(NULLIF(TRIM(model), ''), 'unknown') AS model_key,
             COALESCE(TRIM(workspace_path), '') AS workspace_key,
             COUNT(*),
+            SUM(host='cursor-cloud'),
             COALESCE(SUM(MAX(1, COALESCE(call_count, 1))), 0),
             COALESCE(SUM(total_input_tokens), 0),
             COALESCE(SUM(uncached_input_tokens), 0),
@@ -653,54 +651,29 @@ export class TurnStore {
   }
 
   _upsertTurnInternal(rawTurn, opts = {}) {
-    const enrich = opts.enrich !== false;
     const t = normalizeTurn(rawTurn);
+    if (t.tool !== 'cursor' || !t.sessionId) return this._saveTurn(t, opts);
+    const manageTx = !this.db.isTransaction;
+    if (manageTx) this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = this.reconcileCursor(t, turn => this._saveTurn(turn, opts));
+      if (result.changed && (result.reconciled || result.removed)) this._invalidateWriteCaches();
+      if (result.reconciled) {
+        result.record = opts.enrich === false ? null : this.rowToTurn(this.getExistingStmt.get(result.turnUid));
+      }
+      if (manageTx) this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      if (manageTx) this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  _saveTurn(t, opts) {
+    const enrich = opts.enrich !== false;
     const prev = this.getExistingStmt.get(t.turnUid);
     // A rescan sees the current login, not the historical owner (including unknown).
     if (prev && t.tool === 'antigravity') t.accountId = prev.account_id ?? null;
-
-    let resolvedExplicitCostUsd = t.explicitCostUsd;
-    const matchedCloudUids = [];
-    // Bidirectional deduplication: if a local Cursor hook turn arrives after a cursor-cloud API event
-    // for the same session, remove the overlapping cloud placeholder while preserving its billed explicitCostUsd.
-    if (t.tool === 'cursor' && t.host !== 'cursor-cloud' && t.sessionId) {
-      const cloudRows = this.cursorCloudBySessionStmt.all(t.sessionId);
-      if (cloudRows.length > 0) {
-        let recoveredCost = 0;
-        let hasRecoveredCost = false;
-        for (const cr of cloudRows) {
-          const crMs = Number(cr.completed_at_ms) || 0;
-          const crIn = Number(cr.total_input_tokens) || 0;
-          const crOut = Number(cr.output_tokens) || 0;
-          const closeInTime = Math.abs(crMs - t.completedAtMs) <= 6 * 3600_000;
-          const inputMatch = closeInTime && crIn > 0 && crIn === t.totalInputTokens;
-          const outputMatch = Math.abs(crMs - t.completedAtMs) <= 20_000 && crOut > 0 && crOut === t.outputTokens;
-          const midTurnWindowMatch =
-            Boolean(t.startedAtMs) &&
-            crMs >= t.startedAtMs - 60_000 &&
-            crMs <= t.completedAtMs + 20_000 &&
-            crIn <= t.totalInputTokens;
-          if (inputMatch || outputMatch || midTurnWindowMatch) {
-            matchedCloudUids.push(cr.turn_uid);
-            if (
-              typeof cr.explicit_cost_usd === 'number' &&
-              Number.isFinite(cr.explicit_cost_usd) &&
-              cr.explicit_cost_usd >= 0
-            ) {
-              recoveredCost += cr.explicit_cost_usd;
-              hasRecoveredCost = true;
-            }
-          }
-        }
-        if (
-          hasRecoveredCost &&
-          resolvedExplicitCostUsd === null &&
-          (!prev || prev.explicit_cost_usd === null)
-        ) {
-          resolvedExplicitCostUsd = Number(recoveredCost.toFixed(6));
-        }
-      }
-    }
 
     const usageBucketsJson =
       Array.isArray(t.usageBuckets) && t.usageBuckets.length > 0 ? JSON.stringify(t.usageBuckets) : null;
@@ -747,20 +720,20 @@ export class TurnStore {
       (!preserveStreaming && t.model !== 'unknown' && prev.model !== t.model) ||
       (!prev.workspace_path && Boolean(t.workspacePath)) ||
       (t.accountId !== null && prev.account_id !== t.accountId) ||
-      (resolvedExplicitCostUsd !== null && prev.explicit_cost_usd !== resolvedExplicitCostUsd) ||
+      (t.explicitCostUsd !== null && prev.explicit_cost_usd !== t.explicitCostUsd) ||
       (effectiveUsageBucketsJson !== null && prev.usage_buckets_json !== effectiveUsageBucketsJson) ||
       (t.serviceTier !== null && prev.service_tier !== t.serviceTier) ||
       !prev.local_day ||
       prev.cached_pricing_sig !== pSig;
 
-    if (changed || matchedCloudUids.length > 0) {
+    if (changed) {
       const manageTx = !opts.inTransaction && !this.db.isTransaction;
       if (manageTx) this.db.exec('BEGIN IMMEDIATE');
       try {
         if (changed) {
           const effectiveModel = t.model !== 'unknown' ? t.model : prev ? prev.model : t.model;
           const effectiveExplicitCost =
-            resolvedExplicitCostUsd !== null ? resolvedExplicitCostUsd : prev ? prev.explicit_cost_usd : null;
+            t.explicitCostUsd !== null ? t.explicitCostUsd : prev ? prev.explicit_cost_usd : null;
           const effectiveBucketsObj =
             effectiveUsageBucketsJson !== null
               ? preserveBuckets
@@ -814,7 +787,7 @@ export class TurnStore {
             t.tps,
             t.tpsMethod,
             t.replyPreview,
-            resolvedExplicitCostUsd,
+            t.explicitCostUsd,
             effectiveUsageBucketsJson,
             t.serviceTier,
             cc.costUsd,
@@ -826,12 +799,6 @@ export class TurnStore {
           );
         }
 
-        if (matchedCloudUids.length > 0) {
-          for (const uid of matchedCloudUids) {
-            this.deleteTurnStmt.run(uid);
-            this.deleteTurnSourceStmt.run(uid);
-          }
-        }
         if (manageTx) this.db.exec('COMMIT');
       } catch (err) {
         if (manageTx) this.db.exec('ROLLBACK');
@@ -842,20 +809,16 @@ export class TurnStore {
 
     if (!enrich) {
       return {
-        changed: changed || matchedCloudUids.length > 0,
+        changed,
         record: null,
         turnUid: t.turnUid,
       };
     }
 
     const mergedRow = prev ? (changed ? this.getExistingStmt.get(t.turnUid) : prev) : null;
-    const finalRecordInput =
-      resolvedExplicitCostUsd !== t.explicitCostUsd
-        ? { ...t, explicitCostUsd: resolvedExplicitCostUsd }
-        : t;
     return {
-      changed: changed || matchedCloudUids.length > 0,
-      record: mergedRow ? this.rowToTurn(mergedRow) : this.enrichRecord(finalRecordInput, { customRates }),
+      changed,
+      record: mergedRow ? this.rowToTurn(mergedRow) : this.enrichRecord(t, { customRates }),
     };
   }
 
@@ -880,6 +843,7 @@ export class TurnStore {
     const pSig = `${PRICING_SCHEMA_REV}:${this.getPricingVersionTag()}`;
     const changedUids = [];
     let changedCount = 0;
+    let reconciledCount = 0;
 
     this.db.exec('BEGIN IMMEDIATE');
     try {
@@ -892,6 +856,7 @@ export class TurnStore {
         });
         if (res.changed) {
           changedCount += 1;
+          if (res.reconciled) reconciledCount++;
           if (enrichChanged && res.turnUid) changedUids.push(res.turnUid);
         }
       }
@@ -903,7 +868,7 @@ export class TurnStore {
 
     const changedRecords =
       enrichChanged && changedUids.length > 0 ? this._getTurnsByUidInternal(changedUids, { cache: false }) : [];
-    return { changedCount, changedRecords, total: rawTurns.length };
+    return { changedCount, changedRecords, total: rawTurns.length, ...(reconciledCount ? { reconciledCount } : {}) };
   }
 
   getPricingVersionTag() {
@@ -1308,16 +1273,6 @@ export class TurnStore {
       this._invalidateWriteCaches();
     }
     return removed;
-  }
-
-  getCursorLocalHookRows() {
-    return this.db
-      .prepare(
-        `SELECT session_id, workspace_path, started_at_ms, completed_at_ms, total_input_tokens, output_tokens
-         FROM turns
-         WHERE tool = 'cursor' AND host != 'cursor-cloud'`
-      )
-      .all();
   }
 
   deleteTurnByUid(...args) {
@@ -1750,6 +1705,7 @@ export class TurnStore {
           avgTps: item.avgTps,
           estimatedCostUsd: item.estimatedCostUsd,
           turnCount: item.turnCount,
+          ...(item.cloudTurnCount ? { cloudTurnCount: item.cloudTurnCount } : {}),
           lastActiveAtMs: item.lastActiveAtMs,
           isActive,
         };
@@ -1934,6 +1890,7 @@ export class TurnStore {
         avgTps: fin.avgTps,
         estimatedCostUsd: fin.estimatedCostUsd,
         turnCount: fin.turnCount,
+        cloudTurnCount: fin.cloudTurnCount,
         lastActiveAtMs,
       };
     });
@@ -1985,7 +1942,7 @@ export class TurnStore {
     const rollupRows = tool
       ? this.db
           .prepare(
-            `SELECT tool, turn_count, call_count, total_input_tokens, uncached_input_tokens,
+            `SELECT tool, turn_count, cloud_count, call_count, total_input_tokens, uncached_input_tokens,
                     cache_read_tokens, cache_write_tokens, output_tokens, thinking_tokens,
                     tps_output_sum, tps_duration_sec_sum, cost_usd_sum, savings_usd_sum,
                     priced_turn_count, unpriced_turn_count
@@ -1995,7 +1952,7 @@ export class TurnStore {
           .all(tool, todayKey)
       : this.db
           .prepare(
-            `SELECT tool, turn_count, call_count, total_input_tokens, uncached_input_tokens,
+            `SELECT tool, turn_count, cloud_count, call_count, total_input_tokens, uncached_input_tokens,
                     cache_read_tokens, cache_write_tokens, output_tokens, thinking_tokens,
                     tps_output_sum, tps_duration_sec_sum, cost_usd_sum, savings_usd_sum,
                     priced_turn_count, unpriced_turn_count
@@ -2223,9 +2180,9 @@ export class TurnStore {
       addRollupToAccumulator(modelMap.get(mKey).acc, row);
 
       const rawWs = typeof row.workspace_path === 'string' ? row.workspace_path.trim() : '';
-      const projKey = rawWs || '__independent__';
+      const projKey = rawWs || (row.tool === 'cursor' ? '__unknown_project__' : '__independent__');
       if (!projectMap.has(projKey)) {
-        const name = rawWs ? (rawWs.split('/').filter(Boolean).pop() || rawWs) : '独立对话';
+        const name = rawWs ? (rawWs.split('/').filter(Boolean).pop() || rawWs) : row.tool === 'cursor' ? '未知项目' : '独立对话';
         projectMap.set(projKey, {
           name,
           path: rawWs || '未绑定工作区目录',
@@ -2330,6 +2287,7 @@ export class TurnStore {
           workspacePath,
           workspaceName,
           turnCount: stats.turnCount,
+          ...(stats.cloudTurnCount ? { cloudTurnCount: stats.cloudTurnCount } : {}),
           totalTokens: stats.totalTokens,
           thinkingTokens: stats.thinkingTokens,
           outputTokens: stats.outputTokens,
@@ -2465,9 +2423,9 @@ export class TurnStore {
         }
 
         const rawWs = typeof row.workspace_path === 'string' ? row.workspace_path.trim() : '';
-        const projKey = rawWs || '__independent__';
+        const projKey = rawWs || (row.tool === 'cursor' ? '__unknown_project__' : '__independent__');
         if (!projectMap.has(projKey)) {
-          const name = rawWs ? (rawWs.split('/').filter(Boolean).pop() || rawWs) : '独立对话';
+          const name = rawWs ? (rawWs.split('/').filter(Boolean).pop() || rawWs) : row.tool === 'cursor' ? '未知项目' : '独立对话';
           projectMap.set(projKey, {
             name,
             path: rawWs || '未绑定工作区目录',
@@ -2527,6 +2485,7 @@ export class TurnStore {
           totalTokens: fin.totalTokens,
           costUsd: fin.estimatedCostUsd,
           turnCount: fin.turnCount,
+          cloudTurnCount: fin.cloudTurnCount,
           models: dayModels,
         };
       });
@@ -2540,6 +2499,7 @@ export class TurnStore {
           costUsd: fin.estimatedCostUsd,
           totalTokens: fin.totalTokens,
           turnCount: fin.turnCount,
+          cloudTurnCount: fin.cloudTurnCount,
         };
       })
       .sort((a, b) => ((b.costUsd ?? -1) - (a.costUsd ?? -1)) || (b.totalTokens - a.totalTokens))
@@ -2555,6 +2515,7 @@ export class TurnStore {
         costUsd: fin.estimatedCostUsd,
         totalTokens: fin.totalTokens,
         turnCount: fin.turnCount,
+        cloudTurnCount: fin.cloudTurnCount,
       };
     });
 
@@ -2576,7 +2537,10 @@ export class TurnStore {
         totalInputTokens: todayFin.totalInputTokens,
         outputTokens: todayFin.outputTokens,
         turnCount: todayFin.turnCount,
+        cloudTurnCount: todayFin.cloudTurnCount,
         callCount: todayFin.callCount,
+        confirmedCallCount: todayFin.confirmedCallCount,
+        conversationTurnCount: todayFin.conversationTurnCount,
         cacheRatePct: todayFin.cacheRatePct,
         avgTps: todayFin.avgTps,
         cacheSavingsUsd: todayFin.cacheSavingsUsd,
@@ -2585,16 +2549,19 @@ export class TurnStore {
         costUsd: winFinals[0].estimatedCostUsd,
         totalTokens: winFinals[0].totalTokens,
         turnCount: winFinals[0].turnCount,
+        cloudTurnCount: winFinals[0].cloudTurnCount,
       },
       days30: {
         costUsd: days30Fin.estimatedCostUsd,
         totalTokens: days30Fin.totalTokens,
         turnCount: days30Fin.turnCount,
+        cloudTurnCount: days30Fin.cloudTurnCount,
       },
       month: {
         costUsd: monthFin.estimatedCostUsd,
         totalTokens: monthFin.totalTokens,
         turnCount: monthFin.turnCount,
+        cloudTurnCount: monthFin.cloudTurnCount,
         unpricedTurnCount: monthFin.unpricedTurnCount,
       },
       daily30,
@@ -2653,9 +2620,9 @@ export class TurnStore {
         addRollupToAccumulator(modelMap.get(mName), row);
       }
       const rawWs = typeof row.workspace_path === 'string' ? row.workspace_path.trim() : '';
-      const projKey = rawWs || '__independent__';
+      const projKey = rawWs || (row.tool === 'cursor' ? '__unknown_project__' : '__independent__');
       if (!projectMap.has(projKey)) {
-        const name = rawWs ? (rawWs.split('/').filter(Boolean).pop() || rawWs) : '独立对话';
+        const name = rawWs ? (rawWs.split('/').filter(Boolean).pop() || rawWs) : row.tool === 'cursor' ? '未知项目' : '独立对话';
         projectMap.set(projKey, {
           name,
           path: rawWs || '未绑定工作区目录',
@@ -2710,6 +2677,7 @@ export class TurnStore {
           totalTokens: fin.totalTokens,
           costUsd: fin.estimatedCostUsd,
           turnCount: fin.turnCount,
+          cloudTurnCount: fin.cloudTurnCount,
           models: dayModels,
         };
       });
@@ -2723,6 +2691,7 @@ export class TurnStore {
           costUsd: fin.estimatedCostUsd,
           totalTokens: fin.totalTokens,
           turnCount: fin.turnCount,
+          cloudTurnCount: fin.cloudTurnCount,
         };
       })
       .sort((a, b) => ((b.costUsd ?? -1) - (a.costUsd ?? -1)) || (b.totalTokens - a.totalTokens))
@@ -2738,6 +2707,7 @@ export class TurnStore {
         costUsd: fin.estimatedCostUsd,
         totalTokens: fin.totalTokens,
         turnCount: fin.turnCount,
+        cloudTurnCount: fin.cloudTurnCount,
       };
     });
 
@@ -2759,7 +2729,10 @@ export class TurnStore {
         totalInputTokens: todayFin.totalInputTokens,
         outputTokens: todayFin.outputTokens,
         turnCount: todayFin.turnCount,
+        cloudTurnCount: todayFin.cloudTurnCount,
         callCount: todayFin.callCount,
+        confirmedCallCount: todayFin.confirmedCallCount,
+        conversationTurnCount: todayFin.conversationTurnCount,
         cacheRatePct: todayFin.cacheRatePct,
         avgTps: todayFin.avgTps,
         cacheSavingsUsd: todayFin.cacheSavingsUsd,
@@ -2768,16 +2741,19 @@ export class TurnStore {
         costUsd: winFinals[0].estimatedCostUsd,
         totalTokens: winFinals[0].totalTokens,
         turnCount: winFinals[0].turnCount,
+        cloudTurnCount: winFinals[0].cloudTurnCount,
       },
       days30: {
         costUsd: days30Fin.estimatedCostUsd,
         totalTokens: days30Fin.totalTokens,
         turnCount: days30Fin.turnCount,
+        cloudTurnCount: days30Fin.cloudTurnCount,
       },
       month: {
         costUsd: monthFin.estimatedCostUsd,
         totalTokens: monthFin.totalTokens,
         turnCount: monthFin.turnCount,
+        cloudTurnCount: monthFin.cloudTurnCount,
         unpricedTurnCount: monthFin.unpricedTurnCount,
       },
       daily30,
@@ -2829,6 +2805,7 @@ export class TurnStore {
           tool,
           CAST((? - completed_at_ms) / 604800000 AS INTEGER) AS win_idx,
           COUNT(*) AS turn_count,
+          SUM(host='cursor-cloud') AS cloud_count,
           COALESCE(SUM(MAX(1, call_count)), 0) AS call_count,
           COALESCE(SUM(total_input_tokens), 0) AS total_input_tokens,
           COALESCE(SUM(uncached_input_tokens), 0) AS uncached_input_tokens,
@@ -3003,7 +2980,7 @@ export class TurnStore {
     const rawRows = tool
       ? this.db
           .prepare(
-            `SELECT tool, model, workspace_path, completed_at_ms, call_count,
+            `SELECT tool, host, model, workspace_path, completed_at_ms, call_count,
                     total_input_tokens, uncached_input_tokens, cache_read_tokens,
                     cache_write_tokens, output_tokens, timed_output_tokens, thinking_tokens, tps,
                     cached_cost_usd, cached_savings_usd, cached_cost_priced, cached_cost_partial
@@ -3015,7 +2992,7 @@ export class TurnStore {
           .all(tool, range.startMs, range.endMs)
       : this.db
           .prepare(
-            `SELECT tool, model, workspace_path, completed_at_ms, call_count,
+            `SELECT tool, host, model, workspace_path, completed_at_ms, call_count,
                     total_input_tokens, uncached_input_tokens, cache_read_tokens,
                     cache_write_tokens, output_tokens, timed_output_tokens, thinking_tokens, tps,
                     cached_cost_usd, cached_savings_usd, cached_cost_priced, cached_cost_partial
@@ -3043,7 +3020,7 @@ export class TurnStore {
       addCachedRowToAccumulator(totalsAcc, row);
       toolSet.add(toolKey);
       const ts = Number(row.completed_at_ms) || 0;
-      if (ts > 0 && Number.isFinite(ts)) {
+      if (ts > 0 && Number.isFinite(ts) && row.host !== 'cursor-cloud') {
         if (firstTurnAtMs === null || ts < firstTurnAtMs) firstTurnAtMs = ts;
         if (lastTurnAtMs === null || ts > lastTurnAtMs) lastTurnAtMs = ts;
         const hour = new Date(ts).getHours();
@@ -3053,8 +3030,8 @@ export class TurnStore {
       }
 
       const rawWs = typeof row.workspace_path === 'string' ? row.workspace_path.trim() : '';
-      const projName = rawWs ? (rawWs.split('/').filter(Boolean).pop() || rawWs) : '独立对话';
-      const projKey = rawWs || '__independent__';
+      const projName = rawWs ? (rawWs.split('/').filter(Boolean).pop() || rawWs) : row.tool === 'cursor' ? '未知项目' : '独立对话';
+      const projKey = rawWs || (row.tool === 'cursor' ? '__unknown_project__' : '__independent__');
       if (!projectMap.has(projKey)) {
         projectMap.set(projKey, { name: projName, path: rawWs || '未绑定工作区目录', acc: createUsageAccumulator() });
       }
@@ -3090,7 +3067,7 @@ export class TurnStore {
       } else if (normalizedGroup === 'project') {
         gKey = projKey;
         gLabel = projName;
-        gSublabel = rawWs || '独立对话';
+        gSublabel = rawWs || projName;
         gTool = null;
       } else {
         gKey = `${toolKey}\0${mName}`;
@@ -3158,7 +3135,7 @@ export class TurnStore {
     const histRollups = tool
       ? this.db
           .prepare(
-            `SELECT local_day, tool, turn_count, call_count, total_input_tokens, uncached_input_tokens,
+            `SELECT local_day, tool, turn_count, cloud_count, call_count, total_input_tokens, uncached_input_tokens,
                     cache_read_tokens, cache_write_tokens, output_tokens, thinking_tokens,
                     tps_output_sum, tps_duration_sec_sum, cost_usd_sum, savings_usd_sum,
                     priced_turn_count, unpriced_turn_count
@@ -3169,7 +3146,7 @@ export class TurnStore {
           .all(tool, since90DayKey)
       : this.db
           .prepare(
-            `SELECT local_day, tool, turn_count, call_count, total_input_tokens, uncached_input_tokens,
+            `SELECT local_day, tool, turn_count, cloud_count, call_count, total_input_tokens, uncached_input_tokens,
                     cache_read_tokens, cache_write_tokens, output_tokens, thinking_tokens,
                     tps_output_sum, tps_duration_sec_sum, cost_usd_sum, savings_usd_sum,
                     priced_turn_count, unpriced_turn_count
@@ -3193,6 +3170,7 @@ export class TurnStore {
         return {
           date: d,
           turnCount: s.turnCount,
+          cloudTurnCount: s.cloudTurnCount,
           totalInputTokens: s.totalInputTokens,
           outputTokens: s.outputTokens,
           totalTokens: s.totalTokens,
@@ -3212,6 +3190,7 @@ export class TurnStore {
               label: m.label,
               priced: ms.pricedTurnCount > 0,
               turnCount: ms.turnCount,
+              cloudTurnCount: ms.cloudTurnCount,
               callCount: ms.callCount,
               totalTokens: ms.totalTokens,
               estimatedCostUsd: ms.estimatedCostUsd,
@@ -3227,6 +3206,7 @@ export class TurnStore {
           priced: stats.pricedTurnCount > 0,
           unpricedTurnCount: stats.unpricedTurnCount,
           turnCount: stats.turnCount,
+          cloudTurnCount: stats.cloudTurnCount,
           callCount: stats.callCount,
           totalTokens: stats.totalTokens,
           estimatedCostUsd: stats.estimatedCostUsd,
@@ -3408,6 +3388,7 @@ export class TurnStore {
     const roundedNowMs = Math.round(nowMs);
 
     for (const e of entries) {
+      if (e?.clientCache || e?.stale || (Number.isFinite(e?.resetAtMs) && e.resetAtMs <= nowMs)) continue;
       if (!e || !e.tool || !e.windowId || typeof e.remainingPct !== 'number' || !Number.isFinite(e.remainingPct)) {
         continue;
       }

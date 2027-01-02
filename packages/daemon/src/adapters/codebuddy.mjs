@@ -78,6 +78,12 @@ function extractAssistantText(msgObj) {
   return null;
 }
 
+function ideModel(extra) {
+  // The localized MiMo label is shared by different model versions.
+  if (extra?.modelName === '小米 MiMo' && extra.modelId) return extra.modelId;
+  return extra?.modelName || extra?.modelId;
+}
+
 /**
  * Parse a CodeBuddy CN IDE conversation directory (index.json + messages/*.json).
  * @param {string} sessionDir
@@ -125,6 +131,7 @@ export function parseCodeBuddyIdeSessionDir(
     const reqUsage = req.usage || {};
 
     let model = 'unknown';
+    let requestedModel = null;
     let lastMsg = null;
     let lastExtra = null;
     let lastCreatedMs = null;
@@ -150,15 +157,15 @@ export function parseCodeBuddyIdeSessionDir(
       try {
         const mObj = JSON.parse(readFileSync(mp, 'utf8'));
         const extra = typeof mObj.extra === 'string' ? JSON.parse(mObj.extra) : mObj.extra;
+        // Interrupted requests sometimes retain usage and only the user message.
+        if (mObj.role === 'user') requestedModel ||= ideModel(extra);
         if (mObj.role === 'assistant') {
           if (!lastMsg) {
             lastMsg = mObj;
             lastExtra = extra;
             lastCreatedMs = parseIsoMs(mObj.createdAt);
           }
-          if (model === 'unknown' && (extra?.modelName || extra?.modelId)) {
-            model = extra.modelName || extra.modelId;
-          }
+          if (model === 'unknown') model = ideModel(extra) || 'unknown';
           if (lastMsg && model !== 'unknown') break;
         }
       } catch {
@@ -166,6 +173,7 @@ export function parseCodeBuddyIdeSessionDir(
       }
     }
 
+    if (model === 'unknown' && requestedModel) model = requestedModel;
     const snap = lastExtra?.statsSnapshot || {};
     const totalInputTokens = Number(snap.inputTokens ?? reqUsage.inputTokens) || 0;
     const cacheReadTokens = Number(snap.cachedInputTokens ?? reqUsage.cacheTokens) || 0;

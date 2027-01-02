@@ -11,7 +11,7 @@ export const RECENT_TURNS_CACHE_MAX_ENTRIES = 32;
 export const RECENT_TURNS_CACHE_MAX_ROWS = 200;
 export const TURNS_BY_UID_CACHE_MAX_ENTRIES = 16;
 export const TURNS_BY_UID_CACHE_MAX_ROWS = 500;
-export const ROLLUP_SCHEMA_REV = '2';
+export const ROLLUP_SCHEMA_REV = '3';
 
 /**
  * Revision of what the session-file adapters extract per turn. Bump it whenever a parser starts
@@ -135,6 +135,7 @@ export function isStatsExcludedModel(model) {
 export function createUsageAccumulator() {
   return {
     turnCount: 0,
+    cloudTurnCount: 0,
     callCount: 0,
     totalInputTokens: 0,
     uncachedInputTokens: 0,
@@ -170,6 +171,7 @@ export function addTurnToAccumulator(acc, row, customRates) {
   const timedOut = resolveTimedOutputTokens(row, out);
 
   acc.turnCount += 1;
+  if (row.host === 'cursor-cloud') acc.cloudTurnCount++;
   acc.callCount += calls;
   acc.totalInputTokens += totalIn;
   acc.uncachedInputTokens += uncachedIn;
@@ -221,6 +223,7 @@ export function addCachedRowToAccumulator(acc, row) {
   const timedOut = resolveTimedOutputTokens(row, out);
 
   acc.turnCount += 1;
+  if (row.host === 'cursor-cloud') acc.cloudTurnCount++;
   acc.callCount += calls;
   acc.totalInputTokens += totalIn;
   acc.uncachedInputTokens += uncachedIn;
@@ -244,6 +247,7 @@ export function addCachedRowToAccumulator(acc, row) {
 }
 
 export function addRollupToAccumulator(acc, r) {
+  acc.cloudTurnCount += Number(r.cloud_count) || 0;
   acc.turnCount += Number(r.turn_count) || 0;
   acc.callCount += Number(r.call_count) || 0;
   acc.totalInputTokens += Number(r.total_input_tokens) || 0;
@@ -297,7 +301,11 @@ export function finalizeAccumulator(acc) {
         : null;
 
   return {
+    // Preserve legacy record counts for older API clients and pricing coverage.
     turnCount: Math.round(acc.turnCount),
+    cloudTurnCount: acc.cloudTurnCount,
+    conversationTurnCount: acc.turnCount - acc.cloudTurnCount,
+    confirmedCallCount: acc.callCount - acc.cloudTurnCount,
     callCount: Math.round(acc.callCount),
     totalInputTokens: Math.round(acc.totalInputTokens),
     uncachedInputTokens: Math.round(acc.uncachedInputTokens),

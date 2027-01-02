@@ -39,6 +39,7 @@ struct ContentView: View {
   @State private var draggingProviderKey: String? = nil
 
   private let monitoringPanes: [SettingsAppPaneItem] = [
+    SettingsAppPaneItem(id: "quotas", pane: .quotas, title: "额度总览", icon: "gauge"),
     SettingsAppPaneItem(id: "usage", pane: .usage, title: "用量", icon: "chart.bar.xaxis"),
     SettingsAppPaneItem(id: "turns", pane: .turns, title: "轮次", icon: "clock.arrow.circlepath"),
     SettingsAppPaneItem(id: "fingerprint", pane: .fingerprint, title: "降智检测", icon: "checkmark.shield"),
@@ -330,6 +331,8 @@ struct ContentView: View {
             RemoteHooksSettingsPaneView(vm: vm)
           case .about:
             AboutSettingsPaneView(vm: vm)
+          case .quotas:
+            QuotaOverviewView(vm: vm)
           case .usage:
             UsageSummaryTabView(vm: vm)
               .padding(16)
@@ -351,6 +354,9 @@ struct ContentView: View {
     .onAppear { vm.ensureStarted() }
     .onChange(of: vm.settingsPane) { newPane in
       switch newPane {
+      case .quotas:
+        vm.activeTab = .control
+        vm.fetchUsageSummary(silent: vm.usageData != nil)
       case .usage:
         vm.activeTab = .usage
         vm.fetchUsageSummary()

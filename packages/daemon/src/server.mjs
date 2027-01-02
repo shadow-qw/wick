@@ -576,18 +576,69 @@ export function createMeterServer({
       return result;
     };
   }
-  instrumentAdapterScan('codex', codexAdapter);
-  instrumentAdapterScan('claude', claudeCodeAdapter);
-  instrumentAdapterScan('antigravity', antigravityAdapter);
-  instrumentAdapterScan('codebuddy', codeBuddyAdapter);
-  instrumentAdapterScan('devin', devinAdapter);
-  instrumentAdapterScan('opencode', opencodeAdapter);
-  instrumentAdapterScan('gemini-cli', geminiCliAdapter);
-  instrumentAdapterScan('cline', clineAdapter);
+  const adapters = {
+    codex: codexAdapter, claude: claudeCodeAdapter, antigravity: antigravityAdapter,
+    codebuddy: codeBuddyAdapter, devin: devinAdapter, opencode: opencodeAdapter,
+    'gemini-cli': geminiCliAdapter, cline: clineAdapter,
+  };
+  for (const [key, adapter] of Object.entries(adapters)) instrumentAdapterScan(key, adapter);
+
+  // stop() detaches watchers and timers immediately. Never start a second
+  // asynchronous backfill while the previous start/scan is still unwinding.
+  const watching = new Set();
+  const starting = new Map();
+  function syncWatchers() {
+    if (!enableWatchers) return;
+    for (const [key, adapter] of Object.entries(adapters)) {
+      const wanted = isServerStarted && isToolEnabled(key);
+      if (!wanted) {
+        if (watching.delete(key)) adapter.stop();
+        continue;
+      }
+      if (watching.has(key)) continue;
+      watching.add(key);
+      const launch = () => {
+        if (!watching.has(key)) return;
+        return adapter.start();
+      };
+      const prior = starting.get(key);
+      const ready = prior ? prior.then(() => adapter.waitIdle?.()).then(launch) : Promise.resolve().then(launch);
+      const pending = ready.catch(err => {
+        const health = adapterScanHealth.get(key);
+        health.lastError = String(err?.message || err).slice(0, 240);
+        health.errorCount++;
+        watching.delete(key);
+        adapter.stop();
+      });
+      starting.set(key, pending);
+      pending.then(() => { if (starting.get(key) === pending) starting.delete(key); });
+    }
+    const cursorEnabled = isServerStarted && isToolEnabled('cursor');
+    if (!cursorEnabled) {
+      if (spoolTimer) clearInterval(spoolTimer);
+      if (cursorHistoryTimer) clearInterval(cursorHistoryTimer);
+      if (cursorInitialSyncTimer) clearTimeout(cursorInitialSyncTimer);
+      spoolTimer = cursorHistoryTimer = cursorInitialSyncTimer = null;
+    } else {
+      if (!spoolTimer) {
+        spoolTimer = setInterval(() => {
+          try {
+            const drained = drainCursorSpoolIfEnabled();
+            if (drained.length > 0) onTurnsChanged(drained);
+          } catch {}
+        }, 2500);
+        spoolTimer.unref?.();
+      }
+      if (enableQuotaProbe && !cursorHistoryTimer) {
+        cursorHistoryTimer = setInterval(() => triggerCursorHistorySync(), 300_000);
+        cursorHistoryTimer.unref?.();
+      }
+    }
+  }
 
   function getAdapterScanHealth() {
     return Object.fromEntries(
-      Array.from(adapterScanHealth.values()).map((entry) => [entry.tool, { ...entry }])
+      Array.from(adapterScanHealth.values()).map((entry) => [entry.tool, { ...entry, enabled: isToolEnabled(entry.tool), watching: watching.has(entry.tool) }])
     );
   }
 
@@ -657,34 +708,9 @@ export function createMeterServer({
         else if (!was && now) cdpInjector.pushAll({ force: true, tools: [k] }).catch(() => {});
       }
     }
+    syncWatchers();
     if (config.enabled) {
       const becameEnabled = (k) => (!prevEnabled && config.tools[k] !== false) || (prevTools[k] === false && config.tools[k] !== false);
-      if (enableWatchers) {
-        if (becameEnabled('codex')) {
-          codexAdapter.scan({ maxRecentFiles: 12 }).catch(() => {});
-        }
-        if (becameEnabled('claude')) {
-          claudeCodeAdapter.scanGuarded({ maxRecentFiles: 12 });
-        }
-        if (becameEnabled('antigravity')) {
-          antigravityAdapter.scan({ maxRecentFiles: 8 }).catch(() => {});
-        }
-        if (becameEnabled('codebuddy')) {
-          codeBuddyAdapter.scanGuarded({ maxRecent: 10 });
-        }
-        if (becameEnabled('devin')) {
-          devinAdapter.scan({ maxRecentSessions: 20 }).catch(() => {});
-        }
-        if (becameEnabled('opencode')) {
-          opencodeAdapter.scanGuarded({ maxRecentFiles: 40 });
-        }
-        if (becameEnabled('gemini-cli')) {
-          geminiCliAdapter.scanGuarded({ maxRecentFiles: 20 });
-        }
-        if (becameEnabled('cline')) {
-          clineAdapter.scanGuarded({ maxRecentFiles: 20 });
-        }
-      }
       if (becameEnabled('cursor')) {
         const drained = drainCursorSpoolIfEnabled();
         if (drained.length > 0) onTurnsChanged(drained);
@@ -1072,23 +1098,7 @@ export function createMeterServer({
     const spooled = drainCursorSpoolIfEnabled();
     if (spooled.length > 0) onTurnsChanged(spooled);
 
-    if (enableWatchers) {
-      codexAdapter.start();
-      claudeCodeAdapter.start();
-      devinAdapter.start().catch(() => {});
-      antigravityAdapter.start().catch(() => {});
-      codeBuddyAdapter.start();
-      opencodeAdapter.start();
-      geminiCliAdapter.start();
-      clineAdapter.start();
-      spoolTimer = setInterval(() => {
-        try {
-          const drained = drainCursorSpoolIfEnabled();
-          if (drained.length > 0) onTurnsChanged(drained);
-        } catch {}
-      }, 2500);
-      spoolTimer.unref?.();
-    }
+    syncWatchers();
     cdpInjector?.start();
     if (enableExternalProviders) {
       externalProviders
@@ -1100,15 +1110,13 @@ export function createMeterServer({
         .then((q) => reconcileAndRecordQuotas(q, nowFn()))
         .catch(() => {});
       rescheduleQuotaPollTimer();
-      cursorInitialSyncTimer = setTimeout(() => {
-        cursorInitialSyncTimer = null;
-        triggerCursorHistorySync({ force: true });
-      }, 400);
-      cursorInitialSyncTimer.unref?.();
-      cursorHistoryTimer = setInterval(() => {
-        triggerCursorHistorySync({ force: false });
-      }, 300_000);
-      cursorHistoryTimer.unref?.();
+      if (isToolEnabled('cursor')) {
+        cursorInitialSyncTimer = setTimeout(() => {
+          cursorInitialSyncTimer = null;
+          triggerCursorHistorySync({ force: true });
+        }, 400);
+        cursorInitialSyncTimer.unref?.();
+      }
     }
     if (enableStatusProbe) {
       statusMonitor
@@ -1130,14 +1138,7 @@ export function createMeterServer({
     try {
       eldMonitor.disable();
     } catch {}
-    codexAdapter.stop();
-    claudeCodeAdapter.stop();
-    devinAdapter.stop();
-    antigravityAdapter.stop();
-    codeBuddyAdapter.stop();
-    opencodeAdapter.stop();
-    geminiCliAdapter.stop();
-    clineAdapter.stop();
+    syncWatchers();
     cdpInjector?.stop();
     if (cdpInjector) {
       await Promise.race([
@@ -1159,6 +1160,7 @@ export function createMeterServer({
     sseClients.clear();
     await Promise.race([
       Promise.allSettled([
+        ...starting.values(),
         codexAdapter.waitIdle?.(),
         devinAdapter.waitIdle?.(),
         antigravityAdapter.waitIdle?.(),

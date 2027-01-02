@@ -244,6 +244,7 @@ export function createAlertDispatcher({
           const accTag = acc.accountEmail || acc.id || 'default';
           const label = acc.label || acc.accountEmail || toolLabels[toolKey] || toolKey;
           for (const win of acc.quotaWindows || []) {
+            if (win?.clientCache) continue;
             if (Number.isFinite(win?.resetAtMs) && win.resetAtMs <= nowMs) continue;
             if (typeof win?.remainingPct !== 'number' || !Number.isFinite(win.remainingPct)) continue;
             quotaEntries.push({

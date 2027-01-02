@@ -234,6 +234,34 @@ test('Forked rollout with an unknown parent skips only the file-level baseline, 
   assert.deepEqual(t2.map((t) => [t.turnId, t.totalInputTokens]), [['k-1', 300]]);
 });
 
+test('Devin SWE-2 High switches from trial to list at midnight Pacific without changing SWE-2.1', () => {
+  const turn = { model: 'swe-2-high', uncachedInputTokens: 1e6, cacheReadTokens: 1e6, outputTokens: 1e6 };
+  const completedAtMs = Date.UTC(2027, 0, 1, 8);
+  assert.equal(estimateTurnCost({ ...turn, completedAtMs: completedAtMs - 1 }).costUsd, 3.05);
+  assert.equal(estimateTurnCost({ ...turn, completedAtMs }).costUsd, 18.3);
+  assert.equal(estimateTurnCost({ ...turn, completedAtMs, model: 'swe-2-1-max' }).costUsd, 3.05);
+  assert.equal(resolveModelPricing('swe-2-flash'), null);
+});
+
+test('Antigravity Helium and Neon-S use their respective API rates, including mixed and cached calls', () => {
+  const helium = resolveModelPricing('gemini-helium');
+  assert.deepEqual([helium.input, helium.cacheRead, helium.output], [1.5, 0.075, 7.5]);
+  assert.equal(resolveModelPricing('gemini-4-helium'), helium);
+  assert.equal(resolveModelPricing('google/gemini-4-helium-high'), helium);
+  assert.equal(resolveModelPricing('gemini-4-neon-s'), resolveModelPricing('gemini-4-neon'));
+  const bucket = (m) => ({ m, b: 'le_100k', c: 20, in: 2_000_000, u: 1_000_000, cr: 1_000_000, out: 100_000 });
+  const estimate = (...names) => estimateTurnCost({ model: 'gemini-4-neon', usageBuckets: names.map(bucket) });
+  assert.equal(estimate('gemini-4-neon-s').costUsd, 4.65);
+  const mixed = estimate('gemini-4-hydrogen', 'gemini-4-helium', 'gemini-4-neon-s');
+  assert.equal(mixed.costUsd, 9.3);
+  assert.equal(mixed.partial, false);
+  const unknown = estimate('gemini-4-helium', 'gemini-4-neon-unlisted');
+  assert.equal(unknown.costUsd, 2.325);
+  assert.equal(unknown.partial, true);
+  const override = { input: 1, cacheRead: 0.5, output: 3 };
+  assert.equal(resolveModelPricing('gemini-4-neon-s', { 'gemini-4-neon-s': override }), override);
+});
+
 test('Gemini Flash rates follow the published schedule and Antigravity codenames resolve', () => {
   const rate = (m) => resolveModelPricing(m);
   for (const m of ['gemini-3.8-flash', 'gemini-3.8-flash-n', 'gemini-3.8-flash-tiered', 'gemini-3.6-flash', 'Gemini 3.6 Flash (High)', 'gemini-3.7-flash', 'gemini-3.7-flash-exp-b']) {

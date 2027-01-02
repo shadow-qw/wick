@@ -78,7 +78,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     let maxH = max(420, screenH - 36)
     let targetH = min(maxH, ceil(rawHeight))
     lastPopoverHeight = targetH
-    let targetSize = NSSize(width: 310, height: targetH)
+    let targetSize = NSSize(width: MenuBarPopoverView.width, height: targetH)
     if abs(popover.contentSize.height - targetSize.height) < 0.5 &&
        abs(popover.contentSize.width - targetSize.width) < 0.5 {
       return
@@ -230,9 +230,9 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     vm.fetchAppsStatusHttp(forceRefresh: true)
     vm.fetchUsageSummary(silent: true)
     if lastPopoverHeight > 80 {
-      popover.contentSize = NSSize(width: 310, height: lastPopoverHeight)
+      popover.contentSize = NSSize(width: MenuBarPopoverView.width, height: lastPopoverHeight)
     } else if let view = popover.contentViewController?.view {
-      view.frame = NSRect(x: 0, y: 0, width: 310, height: 480)
+      view.frame = NSRect(x: 0, y: 0, width: MenuBarPopoverView.width, height: 480)
       view.layoutSubtreeIfNeeded()
       let fitH = view.fittingSize.height
       if fitH > 80 {
@@ -382,7 +382,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     }
     for key in candidateKeys {
       guard vm.isToolEnabled(key) else { continue }
-      if let card = vm.usageData?.cards?[key], let first = card.livePrimary() {
+      if let card = vm.menuBarCard(for: key), let first = card.livePrimary() {
         let primary = vm.quotaDisplayMode.displayPct(fromRemaining: first.remainingPct)
         let next = card.quotaWindows?.dropFirst().first
         let secondary = next.flatMap { $0.isCurrent(at: Date()) ? vm.quotaDisplayMode.displayPct(fromRemaining: $0.remainingPct) : nil }
@@ -446,7 +446,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         } else if let card = vm.usageData?.cards?[meta.key] {
           let sym = card.resolvedCurrencySymbol
           if let firstWin = card.livePrimary() {
-            let pct = Int(vm.quotaDisplayMode.displayPct(fromRemaining: firstWin.remainingPct).rounded())
+            let pct = MeterFormat.pct(vm.quotaDisplayMode.displayPct(fromRemaining: firstWin.remainingPct))
             let costPart: String = {
               if vm.quotaDisplayMode == .used {
                 if let used = resolvedBillingAmount(for: card) ?? card.days30.costUsd {
@@ -463,8 +463,8 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
                 return ""
               }
             }()
-            lines.append("\(meta.name): \(firstWin.title) \(vm.quotaDisplayMode.verbLabel)\(pct)%\(costPart)")
-          } else if let hint = card.quotaHint {
+            lines.append("\(meta.name): \(firstWin.title) \(vm.quotaDisplayMode.verbLabel)\(pct)\(costPart)")
+          } else if let hint = card.displayQuotaHint {
             lines.append("\(meta.name): \(hint)")
           } else {
             lines.append("\(meta.name): \(card.statusText ?? "已同步")")

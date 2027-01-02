@@ -46,6 +46,30 @@ extension MeterViewModel {
     }
   }
 
+  private static let managerCli = "/Applications/Antigravity Manager.app/Contents/MacOS/am"
+
+  var canRefreshAntigravity: Bool {
+    isActiveOverall && isToolEnabled("antigravity") &&
+      FileManager.default.isExecutableFile(atPath: Self.managerCli)
+  }
+
+  // Manager can take longer than the daemon's usage budget. Keep the last
+  // values visible until the explicit refresh finishes, then reread the cache.
+  func refreshAntigravityAccounts() {
+    guard canRefreshAntigravity, !antigravityRefreshing else { return }
+    antigravityRefreshing = true
+    antigravityRefreshFailed = false
+    let cli = Self.managerCli
+    Task {
+      let result = await Task.detached(priority: .utility) {
+        Self.runSync(cli, ["refresh"], timeoutSec: 30)
+      }.value
+      antigravityRefreshing = false
+      antigravityRefreshFailed = result != 0
+      fetchUsageSummary(forceRefresh: true)
+    }
+  }
+
   func fetchUsageSummary(silent: Bool = false, forceRefresh: Bool = false) {
     let toolFilter = usageToolFilter
     let days = usageDays
@@ -319,15 +343,15 @@ extension MeterViewModel {
   func exportUsageCsv() {
     guard let data = matchedUsageData else { return }
     let privateExport = privacyMode
-    var lines = [privateExport ? "date,turns" : "date,turns,total_input_tokens,output_tokens,total_tokens,estimated_cost_usd,cache_savings_usd"]
+    var lines = [privateExport ? "date,turns,cloud_bills" : "date,turns,cloud_bills,total_input_tokens,output_tokens,total_tokens,estimated_cost_usd,cache_savings_usd"]
     for pt in data.daily where pt.totalTokens > 0 || pt.turnCount > 0 {
       if privateExport {
-        lines.append("\(pt.date),\(pt.turnCount)")
+        lines.append("\(pt.date),\(pt.conversationTurnCount),\(pt.cloudTurnCount ?? 0)")
         continue
       }
       let usdStr = pt.estimatedCostUsd.map { String(format: "%.6f", locale: Self.posixLocale, $0) } ?? ""
       let savStr = pt.cacheSavingsUsd.map { String(format: "%.6f", locale: Self.posixLocale, $0) } ?? ""
-      lines.append("\(pt.date),\(pt.turnCount),\(pt.totalInputTokens),\(pt.outputTokens),\(pt.totalTokens),\(usdStr),\(savStr)")
+      lines.append("\(pt.date),\(pt.conversationTurnCount),\(pt.cloudTurnCount ?? 0),\(pt.totalInputTokens),\(pt.outputTokens),\(pt.totalTokens),\(usdStr),\(savStr)")
     }
     let panel = NSSavePanel()
     panel.allowedContentTypes = [.commaSeparatedText]

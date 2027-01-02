@@ -81,7 +81,7 @@ export function renderStatusline({
 
   const totals = usage?.today || usage?.totals || {};
   const todayCostNum = totals?.estimatedCostUsd;
-  const turnsCount = totals?.turnCount ?? 0;
+  const turnsCount = totals?.conversationTurnCount ?? totals?.turnCount ?? 0;
   const outTokens = totals?.outputTokens ?? 0;
   const inTokens = totals?.totalInputTokens ?? 0;
 
@@ -90,7 +90,7 @@ export function renderStatusline({
   if (scope !== 'all' && latestTurn?.tool && latestTurn.tool !== scope) latestTurn = null;
   const targetCard = usage?.cards?.[scope];
   const windows = targetCard?.stale ? [] : targetCard?.quotaWindows || [];
-  const valid = (w) => w && (!Number.isFinite(w.resetAtMs) || w.resetAtMs > Date.now());
+  const valid = (w) => w && !w.clientCache && (!Number.isFinite(w.resetAtMs) || w.resetAtMs > Date.now());
   const firstWin = valid(windows[0]) && !targetCard?.primaryExpired ? windows[0] : null;
   const win5h = windows.find((w) => w.windowKind === '5h' && valid(w)) ||
     (!firstWin?.windowKind && firstWin?.windowSeconds === 18000 ? firstWin : null);
@@ -185,6 +185,7 @@ export async function readStatuslineFastOffline(
       .prepare(
         `SELECT
            COALESCE(SUM(turn_count), 0) AS turn_count,
+           COALESCE(SUM(cloud_count), 0) AS cloud_count,
            COALESCE(SUM(total_input_tokens), 0) AS total_input_tokens,
            COALESCE(SUM(output_tokens), 0) AS output_tokens,
            COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens,
@@ -236,6 +237,7 @@ export async function readStatuslineFastOffline(
       usage: {
         totals: {
           turnCount,
+          conversationTurnCount: turnCount - Number(agg.cloud_count || 0),
           totalInputTokens,
           outputTokens,
           totalTokens: totalInputTokens + outputTokens,

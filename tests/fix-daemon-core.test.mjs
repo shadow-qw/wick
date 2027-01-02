@@ -1756,13 +1756,16 @@ test('net: curlFetchRaw sends sensitive headers via -K config file and httpReque
 test('store & receipt: cache_write_tokens triggers upsert change, streakDays exceeds 90, projects localize independent chats, and 0x renders', () => {
   const store = new TurnStore(':memory:');
   try {
+    const now = new Date(2027, 0, 2, 18);
+    const nowMs = now.getTime();
+    const cursorMs = new Date(2027, 0, 2, 10).getTime();
     const first = store.upsertTurn({
       turnUid: 'cursor:cw:1',
       tool: 'cursor',
       sessionId: 'cw',
       turnId: '1',
       model: 'gpt-5',
-      completedAtMs: Date.now(),
+      completedAtMs: cursorMs,
       totalInputTokens: 1000,
       uncachedInputTokens: 500,
       cacheReadTokens: 500,
@@ -1777,7 +1780,7 @@ test('store & receipt: cache_write_tokens triggers upsert change, streakDays exc
       sessionId: 'cw',
       turnId: '1',
       model: 'gpt-5',
-      completedAtMs: Date.now(),
+      completedAtMs: cursorMs,
       totalInputTokens: 1000,
       uncachedInputTokens: 500,
       cacheReadTokens: 0,
@@ -1786,7 +1789,6 @@ test('store & receipt: cache_write_tokens triggers upsert change, streakDays exc
     });
     assert.equal(second.changed, true);
 
-    const now = new Date();
     const todayKey = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
     for (let i = 0; i < 95; i += 1) {
       const day = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i, 12, 0, 0, 0);
@@ -1798,14 +1800,17 @@ test('store & receipt: cache_write_tokens triggers upsert change, streakDays exc
         model: 'gpt-5',
         workspacePath: '',
         completedAtMs: day.getTime(),
-        totalInputTokens: 1000,
+        // Give Codex a clear lead so a tie cannot be resolved by insertion time.
+        totalInputTokens: 2000,
         outputTokens: 100,
       });
     }
-    const receipt = store.getReceiptData({ scope: 'day', date: todayKey, groupBy: 'project' });
+    const receipt = store.getReceiptData({ scope: 'day', date: todayKey, groupBy: 'project', nowMs });
     assert.ok(receipt.streakDays >= 95, `expected streakDays >= 95, got ${receipt.streakDays}`);
     assert.equal(receipt.highlights.topProject.name, '独立对话');
-    assert.equal(store.getUsageSummary({ days: 7 }).byProject[0].name, '独立对话');
+    assert.deepEqual(receipt.items.map(item => item.label), ['独立对话', '未知项目']);
+    const summary = store.getUsageSummary({ days: 7, nowMs });
+    assert.deepEqual(summary.byProject.map(p => [p.name, p.turnCount]), [['独立对话', 7], ['未知项目', 1]]);
 
     const zeroRatioReceipt = { ...receipt, vsDailyAvgRatio: 0 };
     const ascii = renderReceiptAscii(zeroRatioReceipt);

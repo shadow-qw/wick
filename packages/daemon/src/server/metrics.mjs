@@ -167,7 +167,8 @@ export function reconcileAndRecordQuotas({
     let toolSnap = quotas[toolKey];
     if (!toolSnap) continue;
     const isAg = toolKey === 'antigravity';
-    if (isAg || toolSnap.stale) {
+    const expired = snap => snap.quotaWindows?.some(w => Number.isFinite(w?.resetAtMs) && w.resetAtMs <= nowMs);
+    if (isAg || toolSnap.stale || expired(toolSnap) || toolSnap.accounts?.some(expired)) {
       // A reset can occur during the in-memory cache TTL or the network failure grace period.
       toolSnap = {
         ...currentQuota(toolSnap, nowMs),
@@ -190,7 +191,7 @@ export function reconcileAndRecordQuotas({
               isActive: true,
               stale: Boolean(toolSnap.stale),
               fetchedAtMs: toolSnap.fetchedAtMs ?? nowMs,
-              source: 'live',
+              source: toolSnap.source ?? 'live',
             },
           ]
         : [];
@@ -199,6 +200,8 @@ export function reconcileAndRecordQuotas({
     for (const acc of liveAccounts) {
       const accKey = (acc.accountEmail || acc.id || 'default').toLowerCase();
       liveKeys.add(accKey);
+      // A client cache can be displayed but is not a fresh observation.
+      if (acc.source === 'client-cache' || acc.quotaWindows?.some(w => w.clientCache)) continue;
       if (acc.stale || (isAg && (!acc.accountEmail || !acc.quotaWindows?.length))) continue;
       const customLabel = acc.label || profileLabelByKey.get(`${toolKey}:${accKey}`) || undefined;
       const payload = { ...acc, ...(customLabel ? { label: customLabel } : {}) };
@@ -227,28 +230,32 @@ export function reconcileAndRecordQuotas({
     try {
       const cachedRows = store.listAccountQuotas(toolKey).filter((row) => !isAg || row.accountEmail);
       if (cachedRows.length > 0) {
+        const cachedAccount = (row) => ({
+          ...currentQuota(row.snapshot, nowMs),
+          id: row.accountKey,
+          label: row.label || row.snapshot.label || profileLabelByKey.get(`${toolKey}:${row.accountKey}`) || null,
+          accountEmail: row.accountEmail || row.snapshot.accountEmail || null,
+          planTitle: row.planTitle || row.snapshot.planTitle || null,
+          isActive: false,
+          stale: true,
+          fetchedAtMs: row.lastSeenAtMs,
+          source: 'cached',
+        });
         const merged = liveAccounts.map((acc) => {
           const k = (acc.accountEmail || acc.id || 'default').toLowerCase();
           const row = cachedRows.find((r) => r.accountKey === k);
+          if (isAg && acc.source === 'manager' && row?.snapshot && row.lastSeenAtMs > acc.fetchedAtMs) {
+            return cachedAccount(row);
+          }
           const label = acc.label || row?.label || profileLabelByKey.get(`${toolKey}:${k}`) || null;
           return label ? { ...acc, label } : acc;
         });
         for (const row of cachedRows) {
           if (liveKeys.has(row.accountKey) || !row.snapshot) continue;
-          merged.push({
-            ...currentQuota(row.snapshot, nowMs),
-            id: row.accountKey,
-            label: row.label || row.snapshot.label || profileLabelByKey.get(`${toolKey}:${row.accountKey}`) || null,
-            accountEmail: row.accountEmail || row.snapshot.accountEmail || null,
-            planTitle: row.planTitle || row.snapshot.planTitle || null,
-            isActive: false,
-            stale: true,
-            fetchedAtMs: row.lastSeenAtMs,
-            source: 'cached',
-          });
+          merged.push(cachedAccount(row));
           mutatedAccounts = true;
         }
-        if (merged.length > 1 || (liveAccounts.length === 0 && merged.length > 0)) {
+        if (merged.length > 0 && (isAg || merged.length > 1 || liveAccounts.length === 0)) {
           const primary = merged[0];
           nextRaw[toolKey] = {
             ...toolSnap,

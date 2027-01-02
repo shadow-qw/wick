@@ -353,10 +353,14 @@ export function formatDoctorReport(report, cliVersion = getPkgVersion()) {
       const failedRecently =
         typeof item?.lastFailureAtMs === 'number' &&
         (!item?.lastSuccessAtMs || item.lastFailureAtMs > item.lastSuccessAtMs);
-      const mark = failedRecently || (targetAttempts > 0 && targetFailures >= targetAttempts) ? 'WARN' : pushes > 0 ? 'OK  ' : 'SKIP';
+      const disabled = item.enabled === false;
+      const failed = failedRecently || (targetAttempts > 0 && targetFailures >= targetAttempts);
+      const ready = targets > 0 && injected > 0;
+      const mark = disabled ? 'SKIP' : failed ? 'WARN' : ready ? 'OK  ' : 'INFO';
+      const state = disabled ? '未启用' : failed ? '注入失败' : ready ? '运行正常' : '等待连接';
       const err = item?.lastError ? ` | 错误: ${item.lastError}` : '';
       lines.push(
-        `  - [${mark}] ${key.padEnd(11)} pushes=${pushes} fail=${pushFailures} | targets=${injected}/${targets} targetFail=${targetFailures} | watchers=${watchersOpen}/${watchersTotal}${err}`
+        `  - [${mark}] ${key.padEnd(11)} ${state} | pushes=${pushes} success=${item.pushSuccesses ?? 0} fail=${pushFailures} | targets=${injected}/${targets} targetFail=${targetFailures} | watchers=${watchersOpen}/${watchersTotal}${err}`
       );
     }
   }
@@ -403,6 +407,10 @@ export function formatDoctorReport(report, cliVersion = getPkgVersion()) {
   if (scanHealth && typeof scanHealth === 'object' && Object.keys(scanHealth).length > 0) {
     lines.push('- [INFO] 数据源扫描');
     for (const [key, item] of Object.entries(scanHealth)) {
+      if (item.enabled === false) {
+        lines.push(`  - [SKIP] ${key.padEnd(11)} 未启用`);
+        continue;
+      }
       const scanCount = Number(item?.scanCount) || 0;
       const errorCount = Number(item?.errorCount) || 0;
       const changed = typeof item?.lastChangedCount === 'number' ? `${item.lastChangedCount} 条变更` : '无变更计数';
@@ -715,14 +723,14 @@ async function cmdCost(flags, jsonMode = false) {
   const cacheStr = t.cacheRatePct !== null && t.cacheRatePct !== undefined ? `${t.cacheRatePct}%` : '--';
   console.log(`Wick 用量与费用汇总（${rangeLabel}${tool ? ` · ${tool}` : ''}）`);
   console.log(
-    `周期合计: ${t.turnCount} 轮 / ${t.callCount} 次调用 | 输入 ${formatTokens(t.totalInputTokens)} (缓存 ${cacheStr}) | 输出 ${formatTokens(t.outputTokens)} | 均速 ${formatTps(t.avgTps)}`
+    `周期合计: ${t.conversationTurnCount ?? t.turnCount} 轮 / ${t.confirmedCallCount ?? t.callCount} 次调用 / ${t.cloudTurnCount ?? 0} 条云端账单 | 输入 ${formatTokens(t.totalInputTokens)} (缓存 ${cacheStr}) | 输出 ${formatTokens(t.outputTokens)} | 均速 ${formatTps(t.avgTps)}`
   );
   console.log(
     `费用估算: ${fmtUsd(t.estimatedCostUsd)}（缓存节省 ${fmtUsd(t.cacheSavingsUsd)}）${t.unpricedTurnCount > 0 ? ` | 未定价轮次: ${t.unpricedTurnCount}` : ''}`
   );
   if (days !== 1 && usage.today) {
     console.log(
-      `今日快照: ${usage.today.turnCount} 轮 | 总计 ${formatTokens(usage.today.totalTokens)} | 估算 ${fmtUsd(usage.today.estimatedCostUsd)}`
+      `今日快照: ${usage.today.conversationTurnCount ?? usage.today.turnCount} 轮 | 总计 ${formatTokens(usage.today.totalTokens)} | 估算 ${fmtUsd(usage.today.estimatedCostUsd)}`
     );
   }
   if (Array.isArray(usage.byTool) && usage.byTool.length > 0) {
@@ -739,7 +747,7 @@ async function cmdCost(flags, jsonMode = false) {
     for (const row of usage.byModel.slice(0, 12)) {
       const c = row.cacheRatePct !== null && row.cacheRatePct !== undefined ? `${row.cacheRatePct}%` : '--';
       console.log(
-        `- [${row.toolLabel}] ${row.model} | ${row.turnCount}轮 | 输入 ${formatTokens(row.totalInputTokens)} (${c}) | 输出 ${formatTokens(row.outputTokens)} | ${formatTps(row.avgTps)} | ${fmtUsd(row.estimatedCostUsd)}`
+        `- [${row.toolLabel}] ${row.model} | ${row.conversationTurnCount ?? row.turnCount}轮 / ${row.cloudTurnCount ?? 0} 条账单 | 输入 ${formatTokens(row.totalInputTokens)} (${c}) | 输出 ${formatTokens(row.outputTokens)} | ${formatTps(row.avgTps)} | ${fmtUsd(row.estimatedCostUsd)}`
       );
     }
   }

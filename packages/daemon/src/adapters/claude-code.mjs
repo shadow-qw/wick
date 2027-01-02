@@ -632,6 +632,7 @@ export class ClaudeSessionStreamParser {
       }
       accumulateUsageBucket(bucketMap, {
         model: c.model || rt.model,
+        requestAtMs: c.requestStartMs ?? c.firstTsMs,
         serviceTier: c.serviceTier,
         inferenceGeo: c.inferenceGeo,
         uncachedInput,
@@ -665,6 +666,7 @@ export class ClaudeSessionStreamParser {
           }
           accumulateUsageBucket(bucketMap, {
             model: adv.model,
+            requestAtMs: c.requestStartMs ?? c.firstTsMs,
             serviceTier: adv.serviceTier || c.serviceTier,
             inferenceGeo: adv.inferenceGeo || c.inferenceGeo,
             uncachedInput: adv.uncachedInput,

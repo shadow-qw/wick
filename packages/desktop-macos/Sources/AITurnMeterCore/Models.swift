@@ -88,9 +88,25 @@ public struct TurnsSearchResponse: Decodable {
   public let nextCursor: String?
 }
 
-public struct UsageTotals: Decodable {
+public protocol UsageRecordCounts {
+  var turnCount: Int { get }
+  var cloudTurnCount: Int? { get }
+}
+
+public extension UsageRecordCounts {
+  var conversationTurnCount: Int { max(0, turnCount - (cloudTurnCount ?? 0)) }
+  var countLabel: String {
+    guard let bills = cloudTurnCount, bills > 0 else { return "\(turnCount) 轮" }
+    return conversationTurnCount > 0 ? "\(conversationTurnCount) 轮 · \(bills) 条账单" : "\(bills) 条账单"
+  }
+}
+
+public struct UsageTotals: UsageRecordCounts, Decodable {
   public let turnCount: Int
+  public var cloudTurnCount: Int?
   public let callCount: Int
+  public var confirmedCallCount: Int?
+  public var modelCalls: Int { confirmedCallCount ?? max(0, callCount - (cloudTurnCount ?? 0)) }
   public let totalInputTokens: Int
   public let uncachedInputTokens: Int
   public let cacheReadTokens: Int
@@ -145,12 +161,13 @@ public struct UsageTotals: Decodable {
   }
 }
 
-public struct UsageToolRow: Decodable, Identifiable {
+public struct UsageToolRow: UsageRecordCounts, Decodable, Identifiable {
   public var id: String { tool }
   public let tool: String
   public let toolLabel: String
   public let sharePct: Double
   public let turnCount: Int
+  public var cloudTurnCount: Int?
   public let callCount: Int
   public let totalInputTokens: Int
   public let cacheReadTokens: Int
@@ -163,7 +180,7 @@ public struct UsageToolRow: Decodable, Identifiable {
   public let cacheSavingsUsd: Double?
 }
 
-public struct UsageModelRow: Decodable, Identifiable {
+public struct UsageModelRow: UsageRecordCounts, Decodable, Identifiable {
   public var id: String { "\(tool):\(model)" }
   public let tool: String
   public let toolLabel: String
@@ -171,6 +188,7 @@ public struct UsageModelRow: Decodable, Identifiable {
   public let priced: Bool
   public let sharePct: Double
   public let turnCount: Int
+  public var cloudTurnCount: Int?
   public let callCount: Int
   public let totalInputTokens: Int
   public let cacheReadTokens: Int
@@ -183,10 +201,11 @@ public struct UsageModelRow: Decodable, Identifiable {
   public let cacheSavingsUsd: Double?
 }
 
-public struct UsageDailyPoint: Decodable, Identifiable {
+public struct UsageDailyPoint: UsageRecordCounts, Decodable, Identifiable {
   public var id: String { date }
   public let date: String
   public let turnCount: Int
+  public var cloudTurnCount: Int?
   public let totalInputTokens: Int
   public let outputTokens: Int
   public let totalTokens: Int
@@ -194,13 +213,16 @@ public struct UsageDailyPoint: Decodable, Identifiable {
   public let cacheSavingsUsd: Double?
 }
 
-public struct CardTodayMetrics: Decodable {
+public struct CardTodayMetrics: UsageRecordCounts, Decodable {
   public let costUsd: Double?
   public let totalTokens: Int
   public let totalInputTokens: Int
   public let outputTokens: Int
   public let turnCount: Int
+  public var cloudTurnCount: Int?
   public let callCount: Int
+  public var confirmedCallCount: Int?
+  public var modelCalls: Int { confirmedCallCount ?? max(0, callCount - (cloudTurnCount ?? 0)) }
   public let cacheRatePct: Double?
   public let avgTps: Double?
   public let cacheSavingsUsd: Double?
@@ -380,10 +402,20 @@ public struct CardBreakdownSection: Decodable, Identifiable {
   public let items: [CardBreakdownItem]
 }
 
-public struct CardQuotaWindow: Decodable, Identifiable {
+public struct CardQuotaWindow: Decodable, Identifiable, Equatable {
+  public struct SecondaryQuota: Decodable, Equatable {
+    public let title: String
+    public let remainingPct: Double
+    public let resetAtMs: Double?
+  }
+
   public let id: String
   public let title: String
   public let remainingPct: Double
+  public let sourceWindowId: String?
+  public let sourceWindowKind: String?
+  public let clientCache: Bool?
+  public let secondaryQuotas: [SecondaryQuota]?
   public let resetText: String?
   public let pacePct: Double?
   public let subtitle: String?
@@ -391,6 +423,7 @@ public struct CardQuotaWindow: Decodable, Identifiable {
   public let windowKind: String?
   public let windowSeconds: Double?
   public let resetAtMs: Double?
+  public let fetchedAtMs: Double?
   public let runoutSec: Double?
 
   public func isCurrent(at now: Date) -> Bool {
@@ -406,6 +439,10 @@ public struct CardQuotaWindow: Decodable, Identifiable {
     id: String,
     title: String,
     remainingPct: Double,
+    sourceWindowId: String? = nil,
+    sourceWindowKind: String? = nil,
+    clientCache: Bool? = nil,
+    secondaryQuotas: [SecondaryQuota]? = nil,
     resetText: String? = nil,
     pacePct: Double? = nil,
     subtitle: String? = nil,
@@ -413,11 +450,16 @@ public struct CardQuotaWindow: Decodable, Identifiable {
     windowKind: String? = nil,
     windowSeconds: Double? = nil,
     resetAtMs: Double? = nil,
+    fetchedAtMs: Double? = nil,
     runoutSec: Double? = nil
   ) {
     self.id = id
     self.title = title
     self.remainingPct = remainingPct
+    self.sourceWindowId = sourceWindowId
+    self.sourceWindowKind = sourceWindowKind
+    self.clientCache = clientCache
+    self.secondaryQuotas = secondaryQuotas
     self.resetText = resetText
     self.pacePct = pacePct
     self.subtitle = subtitle
@@ -425,6 +467,7 @@ public struct CardQuotaWindow: Decodable, Identifiable {
     self.windowKind = windowKind
     self.windowSeconds = windowSeconds
     self.resetAtMs = resetAtMs
+    self.fetchedAtMs = fetchedAtMs
     self.runoutSec = runoutSec
   }
 }
@@ -434,17 +477,13 @@ public struct ProviderAccountSnapshot: Decodable, Identifiable, Equatable {
   public let accountEmail: String?
   public let label: String?
   public let planTitle: String?
-  public let quotaWindows: [CardQuotaWindow]?
+  public fileprivate(set) var quotaWindows: [CardQuotaWindow]?
   public let resetCreditsText: String?
-  public let quotaHint: String?
+  public fileprivate(set) var quotaHint: String?
   public let isActive: Bool?
   public let stale: Bool?
   public let fetchedAtMs: Double?
   public let source: String?
-
-  public static func == (lhs: ProviderAccountSnapshot, rhs: ProviderAccountSnapshot) -> Bool {
-    lhs.id == rhs.id && lhs.accountEmail == rhs.accountEmail && lhs.label == rhs.label && lhs.isActive == rhs.isActive && lhs.stale == rhs.stale
-  }
 }
 
 public struct CardSessionSummary: Codable, Identifiable, Equatable, Sendable {
@@ -461,6 +500,7 @@ public struct CardSessionSummary: Codable, Identifiable, Equatable, Sendable {
   public let avgTps: Double?
   public let estimatedCostUsd: Double?
   public let turnCount: Int?
+  public var cloudTurnCount: Int?
   public let lastActiveAtMs: Double?
   public let isActive: Bool?
 
@@ -587,7 +627,7 @@ public struct CodexBarCardSnapshot: Decodable {
   /// Compact indicators must not silently substitute the next (e.g. weekly) window.
   public func livePrimary(at now: Date = Date()) -> CardQuotaWindow? {
     guard stale != true, primaryExpired != true, let first = quotaWindows?.first,
-          first.remainingPct.isFinite, first.isCurrent(at: now) else { return nil }
+          first.clientCache != true, first.remainingPct.isFinite, first.isCurrent(at: now) else { return nil }
     return first
   }
 
@@ -595,9 +635,9 @@ public struct CodexBarCardSnapshot: Decodable {
   public let needsAuth: Bool?
   public let accountEmail: String?
   public let planTitle: String?
-  public let quotaWindows: [CardQuotaWindow]?
+  public fileprivate(set) var quotaWindows: [CardQuotaWindow]?
   public let resetCreditsText: String?
-  public let quotaHint: String?
+  public fileprivate(set) var quotaHint: String?
   public let latestTpsText: String?
   public let latestCacheText: String?
   public let latestTurnSubline: String?
@@ -612,7 +652,7 @@ public struct CodexBarCardSnapshot: Decodable {
   public let breakdowns: [CardBreakdownSection]?
   public let topModel: String?
   public let recentSessions: [CardSessionSummary]?
-  public let accounts: [ProviderAccountSnapshot]?
+  public fileprivate(set) var accounts: [ProviderAccountSnapshot]?
 
   public var resolvedCurrencySymbol: String {
     if let sym = currencySymbol, !sym.isEmpty { return sym }
@@ -711,11 +751,41 @@ public struct CodexBarCardSnapshot: Decodable {
   }
 }
 
-public struct UsageWorkspaceRow: Decodable, Identifiable, Equatable {
+extension PopoverSectionsConfig {
+  /// Filter a display copy so settings, alerts and usage history keep the original readings.
+  public func menuBarCard(_ card: CodexBarCardSnapshot, for provider: String) -> CodexBarCardSnapshot {
+    guard !showAntigravityClaudeGPTQuota, provider == "antigravity" || provider == "all" else { return card }
+    func visible(_ window: CardQuotaWindow) -> Bool {
+      if provider == "all" {
+        guard window.id.hasPrefix("overview-antigravity") else { return true }
+        return window.sourceWindowId?.hasPrefix("ag-claude-gpt") != true
+      }
+      return !window.id.hasPrefix("ag-claude-gpt") && window.group != "Claude / GPT"
+    }
+    func visibleHint(_ hint: String?) -> String? {
+      hint?.hasPrefix("Claude / GPT") == true ? nil : hint
+    }
+    var result = card
+    result.quotaWindows = card.quotaWindows?.filter(visible)
+    if provider == "antigravity" {
+      result.quotaHint = visibleHint(card.quotaHint)
+      result.accounts = card.accounts?.map { account in
+        var filtered = account
+        filtered.quotaWindows = account.quotaWindows?.filter(visible)
+        filtered.quotaHint = visibleHint(account.quotaHint)
+        return filtered
+      }
+    }
+    return result
+  }
+}
+
+public struct UsageWorkspaceRow: UsageRecordCounts, Decodable, Identifiable, Equatable {
   public var id: String { workspacePath }
   public let workspacePath: String
   public let workspaceName: String
   public let turnCount: Int
+  public var cloudTurnCount: Int?
   public let totalTokens: Int
   public let thinkingTokens: Int?
   public let outputTokens: Int?
@@ -746,12 +816,13 @@ public struct UsageWorkspaceRow: Decodable, Identifiable, Equatable {
   }
 }
 
-public struct UsageProjectRow: Decodable, Identifiable {
+public struct UsageProjectRow: UsageRecordCounts, Decodable, Identifiable {
   public var id: String { "\(name)-\(path)" }
   public let name: String
   public let path: String
   public let sharePct: Double
   public let turnCount: Int
+  public var cloudTurnCount: Int?
   public let callCount: Int
   public let totalInputTokens: Int
   public let cacheReadTokens: Int
@@ -1223,8 +1294,9 @@ public struct SessionTimelineTurn: Decodable, Identifiable {
   public let cumulativeCostUsd: Double?
 }
 
-public struct SessionTimelineSummary: Decodable {
+public struct SessionTimelineSummary: UsageRecordCounts, Decodable {
   public let turnCount: Int
+  public var cloudTurnCount: Int?
   public let ttlDropCount: Int
   public let peakInputTokens: Int
   public let totalCostUsd: Double
@@ -1464,6 +1536,7 @@ public struct StatusResponse: Decodable {
 }
 
 public enum SettingsPane: Hashable {
+  case quotas
   case general
   case usage
   case menuBar
@@ -1769,7 +1842,7 @@ public struct QuotaAlertEvaluator: Sendable {
     for providerKey in cards.keys.sorted() {
       guard providerKey != "all", let card = cards[providerKey] else { continue }
 
-      for win in card.quotaWindows ?? [] where card.stale != true && win.isCurrent(at: now) {
+      for win in card.quotaWindows ?? [] where card.stale != true && win.clientCache != true && win.isCurrent(at: now) {
         guard win.remainingPct.isFinite else { continue }
         let windowKey = quotaKey(providerKey, card, win)
         lastRemainingByWindow[windowKey] = win.remainingPct
@@ -1905,7 +1978,7 @@ public struct QuotaAlertEvaluator: Sendable {
           ?? card.providerShortName
           ?? providerKey
 
-        for win in card.quotaWindows ?? [] where card.stale != true && win.isCurrent(at: now) {
+        for win in card.quotaWindows ?? [] where card.stale != true && win.clientCache != true && win.isCurrent(at: now) {
           guard win.remainingPct.isFinite else { continue }
           let windowKey = quotaKey(providerKey, card, win)
           let previousRemaining = lastRemainingByWindow[windowKey]

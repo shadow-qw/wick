@@ -149,7 +149,7 @@ export function handleUsageRequest(req, res, url, ctx) {
     if (url.searchParams.get('privacy') === '1') {
       res.setHeader('X-Wick-Redacted', '1');
       // Explicit allowlist: newly added export columns stay private by default.
-      const visible = new Set(['date', 'localDay', 'tool', 'turnCount', 'callCount', 'unpricedTurnCount']);
+      const visible = new Set(['date', 'localDay', 'tool', 'turnCount', 'callCount', 'unpricedTurnCount', 'recordType', 'cloudTurnCount', 'conversationTurnCount', 'confirmedCallCount']);
       const aliases = new Map();
       rows = rows.map(row => {
         const result = Object.fromEntries(Object.entries(row).filter(([key]) => visible.has(key)));

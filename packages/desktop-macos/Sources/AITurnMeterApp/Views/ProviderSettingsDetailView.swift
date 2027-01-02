@@ -19,10 +19,11 @@ struct ProviderSettingsDetailView: View {
     let entry = vm.apps[key]
     let card = vm.usageData?.cards?[key]
     let latestTurn = entry?.latestTurn
+    let agAccounts = key == "antigravity" ? card?.antigravityQuotaAccounts ?? [] : []
     let rawWindows = card?.quotaWindows ?? []
     let windows = (key == "claude" && !vm.claudeQuotaEnabled) ? [] : rawWindows
     let appInstalled = entry?.installed ?? false
-    let hasCliActivity = !windows.isEmpty
+    let hasCliActivity = !windows.isEmpty || !agAccounts.isEmpty
       || ((key != "claude" || vm.claudeQuotaEnabled) && card?.accountEmail != nil)
       || latestTurn != nil
       || (card?.today.turnCount ?? 0) > 0
@@ -66,7 +67,11 @@ struct ProviderSettingsDetailView: View {
 
             Button {
               vm.refreshDoctorAndBootstrap()
-              vm.fetchUsageSummary(forceRefresh: true)
+              if key == "antigravity" && vm.canRefreshAntigravity {
+                vm.refreshAntigravityAccounts()
+              } else {
+                vm.fetchUsageSummary(forceRefresh: true)
+              }
             } label: {
               Image(systemName: "arrow.clockwise")
                 .font(.system(size: 12))
@@ -144,6 +149,19 @@ struct ProviderSettingsDetailView: View {
                 .controlSize(.small)
                 .disabled(!appInstalled || !enabled || !vm.isActiveOverall || vm.busy || vm.runtime.runningFromDmg)
                 .help("显示此客户端的 TPS")
+              }
+              if key == "antigravity" {
+                Divider().padding(.leading, 14)
+                settingsControlRow(title: "在菜单栏显示 Claude / GPT 额度") {
+                  Toggle("在菜单栏显示 Claude / GPT 额度", isOn: Binding(
+                    get: { vm.menuBarConfig.popoverSections.showAntigravityClaudeGPTQuota },
+                    set: { value in vm.updateMenuBarConfig { $0.popoverSections.showAntigravityClaudeGPTQuota = value } }
+                  ))
+                  .toggleStyle(.switch)
+                  .labelsHidden()
+                  .controlSize(.small)
+                  .help("关闭后，菜单栏和额度总览只显示 Antigravity 的 Gemini 额度。软件详情页仍显示全部额度。")
+                }
               }
               if appInstalled && ["antigravity", "cursor", "devin"].contains(key) {
                 Divider().padding(.leading, 14)
@@ -334,22 +352,32 @@ struct ProviderSettingsDetailView: View {
 
         // Card 2: Quota & Spend (Core Focus)
         VStack(alignment: .leading, spacing: 8) {
-          Text("额度与用量")
-            .font(.system(size: 12.5, weight: .semibold))
-            .foregroundColor(.secondary)
-            .padding(.horizontal, 2)
+          HStack {
+            Text("额度与用量")
+              .font(.system(size: 12.5, weight: .semibold))
+              .foregroundColor(.secondary)
+            Spacer()
+            if key == "antigravity" && vm.canRefreshAntigravity {
+              AntigravityRefreshButton(vm: vm)
+            }
+          }
+          .padding(.horizontal, 2)
 
           SettingsGroupCard {
-            if key == "antigravity", card?.stale == true, let time = card?.quotaFetchedAtMs {
+            if key == "antigravity" && (vm.antigravityRefreshFailed || vm.usageRefreshFailed) {
+              Text("刷新失败，仍显示上次查询结果").font(.caption).foregroundColor(WickPalette.warning)
+                .padding(.horizontal, 14).padding(.top, 10)
+            }
+            if !agAccounts.isEmpty {
+              AccountQuotaList(vm: vm, accounts: agAccounts, settings: true, isAntigravity: true)
+                .padding(14)
+              Divider().padding(.leading, 14)
+            } else if key == "antigravity", card?.stale == true, let time = card?.quotaFetchedAtMs {
               settingsKVRow(title: "上次成功查询", value: MeterFormat.timeText(time))
             }
-            if !windows.isEmpty {
-              ForEach(Array(windows.enumerated()), id: \.element.id) { idx, win in
-                if idx > 0 {
-                  Divider().padding(.leading, 14)
-                }
-                providerQuotaRow(win: win)
-              }
+            if !windows.isEmpty && (agAccounts.isEmpty || card?.accountEmail == nil) {
+              QuotaWindowList(vm: vm, windows: windows, settings: true, cached: card?.stale == true)
+                .padding(14)
               if let resetCredits = card?.resetCreditsText, !resetCredits.isEmpty {
                 Divider().padding(.leading, 14)
                 settingsKVRow(
@@ -365,7 +393,7 @@ struct ProviderSettingsDetailView: View {
                     .font(.system(size: 12.5))
                     .foregroundColor(.primary)
                   Text(
-                    card?.quotaHint ?? (
+                    card?.displayQuotaHint ?? (
                       vm.hasCursorCookie
                         ? "未读取到套餐限额，可读取本机凭证或重新登录"
                         : "需连接 cursor.com 会话，才可同步套餐剩余百分比与重置时间"
@@ -433,7 +461,7 @@ struct ProviderSettingsDetailView: View {
                     .font(.system(size: 12.5))
                     .foregroundColor(.primary)
                   Text(
-                    card?.quotaHint ?? (
+                    card?.displayQuotaHint ?? (
                       vm.hasClaudeCookie
                         ? "未读取到套餐限额，可读取本机凭证或重新登录"
                         : "可读取本机 Claude 桌面版登录态，或网页登录 claude.ai 同步额度"
@@ -472,7 +500,7 @@ struct ProviderSettingsDetailView: View {
                 settingsKVRow(title: "额外按量用量", value: PrivacyRedactor.redactText(resetCredits, enabled: vm.privacyMode))
               }
               Divider().padding(.leading, 14)
-            } else if let hint = card?.quotaHint, !hint.isEmpty {
+            } else if agAccounts.isEmpty, let hint = card?.displayQuotaHint, !hint.isEmpty {
               HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
                   Text("套餐剩余额度")
@@ -520,71 +548,6 @@ struct ProviderSettingsDetailView: View {
       }
       .padding(24)
     }
-  }
-
-  private func quotaBarColor(for level: QuotaHealthLevel) -> Color {
-    switch level {
-    case .normal: return WickPalette.quotaNormal
-    case .warning: return WickPalette.warning
-    case .critical: return WickPalette.critical
-    }
-  }
-
-  private func providerQuotaRow(win: CardQuotaWindow) -> some View {
-    let pct = vm.quotaDisplayMode.displayPct(fromRemaining: win.remainingPct)
-    let clamped = min(1.0, max(0.0, pct / 100.0))
-    let pctRounded = Int(pct.rounded())
-    let barColor = quotaBarColor(for: win.healthLevel)
-
-    return VStack(alignment: .leading, spacing: 6) {
-      HStack {
-        Text("\(win.title) \(vm.quotaDisplayMode.verbLabel) \(pctRounded)%")
-          .font(.system(size: 12.5, weight: .medium))
-          .monospacedDigit()
-        Spacer()
-        if let resetText = win.resetText, !resetText.isEmpty {
-          Text(resetText)
-            .font(.system(size: 11.5))
-            .monospacedDigit()
-            .foregroundColor(.secondary)
-        }
-      }
-
-      GeometryReader { geo in
-        ZStack(alignment: .leading) {
-          Capsule()
-            .fill(Color.primary.opacity(0.09))
-          if clamped > 0 {
-            Capsule()
-              .fill(barColor)
-              .frame(width: max(5, geo.size.width * CGFloat(clamped)))
-          }
-          if let pacePct = vm.quotaDisplayMode.displayPacePct(fromRemainingPace: win.pacePct) {
-            let paceFrac = min(1.0, max(0.0, pacePct / 100.0))
-            let paceX = min(max(0, geo.size.width - 5.0), max(0, geo.size.width * CGFloat(paceFrac) - 2.5))
-            ZStack {
-              RoundedRectangle(cornerRadius: 1)
-                .fill(Color(nsColor: .controlBackgroundColor))
-                .frame(width: 5.0, height: 8)
-              RoundedRectangle(cornerRadius: 0.75)
-                .fill(WickPalette.paceGreen)
-                .frame(width: 2.0, height: 8)
-            }
-            .offset(x: paceX)
-          }
-        }
-      }
-      .frame(height: 6)
-
-      if let sub = win.subtitle, !sub.isEmpty {
-        Text(PrivacyRedactor.redactText(sub, enabled: vm.privacyMode))
-          .font(.system(size: 11))
-          .monospacedDigit()
-          .foregroundColor(.secondary)
-      }
-    }
-    .padding(.horizontal, 14)
-    .padding(.vertical, 11)
   }
 }
 

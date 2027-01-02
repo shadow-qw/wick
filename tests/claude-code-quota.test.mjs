@@ -819,6 +819,29 @@ test('parseClaudeQuotaUsage and assembleAllQuotas normalize 5h/weekly, weekly ca
   assert.equal(assembled.all.accountEmail, '1 个已登录账号');
 });
 
+test('overview keeps exact secondary percentages, local reset deadlines and period kinds', () => {
+  const { all } = assembleAllQuotas({
+    codex: { quotaWindows: [
+      { id: 'codex-session', title: '会话', remainingPct: 60, windowKind: '5h', group: 'Codex' },
+      { id: 'codex-weekly', title: '每周', remainingPct: 88.3, windowKind: 'weekly', resetAtMs: 15000 },
+    ] },
+    cursor: { quotaWindows: [
+      { id: 'cursor-auto', title: 'Cursor 模型', remainingPct: 75 },
+      { id: 'cursor-other', title: '其他模型', remainingPct: 0, resetAtMs: 12000 },
+      { id: 'cursor-grok', title: 'Grok Bot', remainingPct: 99.8, resetAtMs: 9000 },
+    ] },
+  });
+  const [codex, cursor] = all.quotaWindows;
+  assert.equal(codex.sourceWindowKind, '5h');
+  assert.equal(codex.group, undefined);
+  assert.deepEqual(codex.secondaryQuotas, [{ title: '每周', remainingPct: 88.3, resetAtMs: 15000 }]);
+  assert.deepEqual(cursor.secondaryQuotas, [
+    { title: '其他模型', remainingPct: 0, resetAtMs: 12000 },
+    { title: 'Grok Bot', remainingPct: 99.8, resetAtMs: 9000 },
+  ]);
+  assert.match(cursor.subtitle, /Grok Bot 99\.8%/);
+});
+
 test('fetchClaudeQuota handles OAuth priority, Web Cookie fallback, 429 stale grace, and offline history fallback', async () => {
   resetQuotaCacheForTests();
   const tmp = mkdtempSync(join(tmpdir(), 'atm-claude-fetch-'));

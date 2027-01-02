@@ -71,7 +71,7 @@ struct QuotaBurndownView: View {
           .foregroundColor(.secondary)
           .padding(.vertical, 12)
       } else {
-        ForEach(filteredSeries.prefix(4)) { series in
+        ForEach(filteredSeries) { series in
           QuotaBurndownSeriesCard(
             series: series,
             hours: hours,

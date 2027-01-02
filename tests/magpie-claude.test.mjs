@@ -39,6 +39,31 @@ function magpieCostStateLine(modelUsage) {
   });
 }
 
+test('Magpie splits DeepSeek calls at peak boundaries using request time, even after storage', () => {
+  const model = 'deepseek-v4.1-flash-ioa';
+  const assistant = (id, ts) => magpieLine('assistant', ts, {
+    id, model, role: 'assistant', content: [{ type: 'text', text: 'ok' }],
+    usage: { input_tokens: 10000, cache_read_input_tokens: 20000, output_tokens: 1000 },
+  }, { requestRef: id });
+  const [turn] = parseClaudeCodeSessionContent([
+    magpieLine('user', '2026-12-23T03:59:54Z', { role: 'user', content: 'hi' }),
+    magpieApiRequestLine('a', '2026-12-23T03:59:59Z', model),
+    assistant('a', '2026-12-23T04:00:01Z'),
+    magpieApiRequestLine('b', '2026-12-23T04:00:02Z', model),
+    assistant('b', '2026-12-23T04:00:03Z'),
+  ].join('\n'), { host: 'claude-magpie' });
+  assert.deepEqual(turn.usageBuckets.map(b => b.peak), [true, false]);
+  const stored = { ...turn, usageBuckets: JSON.stringify(turn.usageBuckets) };
+  assert.equal(estimateTurnCost(stored).costUsd, 0.00648);
+  assert.equal(estimateTurnCost(stored, { [model]: { input: 1, cacheRead: 0, output: 1 } }).costUsd, 0.022);
+  for (const [date, price] of [
+    ['2026-12-23T01:00Z', 0.3], ['2026-12-23T06:00Z', 0.3], ['2026-12-23T10:00Z', 0.15],
+    ['2026-12-26T02:00Z', 0.15], ['2027-01-01T02:00Z', 0.15],
+  ]) {
+    assert.equal(estimateTurnCost({ model, completedAtMs: Date.parse(date), totalInputTokens: 1e6 }).costUsd, price);
+  }
+});
+
 test('ClaudeCodeAdapter ingests Magpie transcripts as claude/claude-magpie with TPS', () => {
   const root = mkdtempSync(join(tmpdir(), 'atm-magpie-'));
   const store = new TurnStore(':memory:');

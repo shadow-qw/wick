@@ -105,29 +105,7 @@ export function drainCursorSpool(store, stateDir = defaultStateDir()) {
   return records;
 }
 
-export function buildCursorHookOverlapIndex(hookRows = []) {
-  const bySession = new Map();
-  for (const row of hookRows) {
-    if (!row || !row.session_id) continue;
-    let entry = bySession.get(row.session_id);
-    if (!entry) {
-      entry = { workspacePath: null, hooks: [] };
-      bySession.set(row.session_id, entry);
-    }
-    if (!entry.workspacePath && row.workspace_path) {
-      entry.workspacePath = row.workspace_path;
-    }
-    entry.hooks.push({
-      startedAtMs: Number(row.started_at_ms) || null,
-      completedAtMs: Number(row.completed_at_ms) || 0,
-      totalInputTokens: Number(row.total_input_tokens) || 0,
-      outputTokens: Number(row.output_tokens) || 0,
-    });
-  }
-  return bySession;
-}
-
-export function parseCursorApiUsageEvent(ev, overlapIndex = null) {
+export function parseCursorApiUsageEvent(ev) {
   if (!ev || typeof ev !== 'object') return null;
   const tsMs = Number(ev.timestamp);
   if (!Number.isFinite(tsMs) || tsMs <= 0) return null;
@@ -139,7 +117,7 @@ export function parseCursorApiUsageEvent(ev, overlapIndex = null) {
   const outputTokens = Math.max(0, Math.round(Number(usage.outputTokens) || 0));
   const totalInputTokens = uncachedInputTokens + cacheReadTokens + cacheWriteTokens;
 
-  const rawCents = Number(usage.totalCents);
+  const rawCents = usage.totalCents == null || usage.totalCents === '' ? NaN : Number(usage.totalCents);
   const explicitCostUsd = Number.isFinite(rawCents) && rawCents >= 0 ? rawCents / 100 : null;
 
   if (totalInputTokens === 0 && outputTokens === 0 && (explicitCostUsd === null || explicitCostUsd <= 0)) {
@@ -147,30 +125,6 @@ export function parseCursorApiUsageEvent(ev, overlapIndex = null) {
   }
 
   const convId = typeof ev.conversationId === 'string' && ev.conversationId.trim() ? ev.conversationId.trim() : null;
-  let workspacePath = null;
-
-  if (convId && overlapIndex && overlapIndex.has(convId)) {
-    const entry = overlapIndex.get(convId);
-    workspacePath = entry.workspacePath || null;
-    for (const h of entry.hooks) {
-      const closeInTime = Math.abs(h.completedAtMs - tsMs) <= 6 * 3600_000;
-      if (closeInTime && h.totalInputTokens > 0 && h.totalInputTokens === totalInputTokens) {
-        return null;
-      }
-      if (Math.abs(h.completedAtMs - tsMs) <= 20_000 && h.outputTokens > 0 && h.outputTokens === outputTokens) {
-        return null;
-      }
-      if (
-        h.startedAtMs &&
-        tsMs >= h.startedAtMs - 60_000 &&
-        tsMs <= h.completedAtMs + 20_000 &&
-        totalInputTokens <= h.totalInputTokens
-      ) {
-        return null;
-      }
-    }
-  }
-
   const d = new Date(tsMs);
   const dayKey = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   const sessionId = convId || `cursor-cloud-${dayKey}`;
@@ -186,7 +140,7 @@ export function parseCursorApiUsageEvent(ev, overlapIndex = null) {
     sessionId,
     turnId: rawEventId,
     model: typeof ev.model === 'string' && ev.model.trim() ? ev.model.trim() : 'cursor',
-    workspacePath,
+    workspacePath: null,
     startedAtMs: Math.round(tsMs),
     completedAtMs: Math.round(tsMs),
     callCount: 1,
@@ -231,7 +185,7 @@ export async function syncCursorHistoryEvents(
   const latestSavedMs = Number(store.getMeta?.('cursor_history_latest_ms')) || 0;
   const startDateMs = backfilled && latestSavedMs > 0 ? Math.max(0, latestSavedMs - 3600_000) : 0;
 
-  const overlapIndex = buildCursorHookOverlapIndex(store.getCursorLocalHookRows?.() || []);
+  let reconciled = 0;
   let newestSeenMs = latestSavedMs;
   let totalChanged = 0;
   let completed = false;
@@ -289,19 +243,14 @@ export async function syncCursorHistoryEvents(
     for (const ev of events) {
       const ts = Number(ev?.timestamp);
       if (Number.isFinite(ts) && ts > newestSeenMs) newestSeenMs = ts;
-      const parsed = parseCursorApiUsageEvent(ev, overlapIndex);
-      if (!parsed) {
-        const rawId = typeof ev?.usageEventId === 'string' && ev.usageEventId.trim() ? ev.usageEventId.trim() : null;
-        if (rawId && typeof store.deleteTurnByUid === 'function') {
-          store.deleteTurnByUid(`cursor:api:${rawId}`);
-        }
-        continue;
-      }
+      const parsed = parseCursorApiUsageEvent(ev);
+      if (!parsed) continue;
       parsedBatch.push(parsed);
     }
     if (typeof store.upsertTurnsBatch === 'function') {
       const res = store.upsertTurnsBatch(parsedBatch, { enrichChanged: Boolean(onBatch) });
-      totalChanged += res.changedCount;
+      reconciled += res.reconciledCount || 0;
+      totalChanged += res.changedCount - (res.reconciledCount || 0);
       if (res.changedRecords.length > 0) batchRecords.push(...res.changedRecords);
     } else {
       for (const parsed of parsedBatch) {
@@ -323,7 +272,7 @@ export async function syncCursorHistoryEvents(
     }
   }
 
-  if (newestSeenMs > latestSavedMs) {
+  if (completed && newestSeenMs > latestSavedMs) {
     store.setMeta?.('cursor_history_latest_ms', String(Math.round(newestSeenMs)));
   }
   if (completed && !backfilled) {
@@ -334,5 +283,5 @@ export async function syncCursorHistoryEvents(
   store.setMeta?.('cursor_history_sync_error_kind', syncErrorKind || '');
   store.setMeta?.('cursor_history_sync_attempt_at_ms', String(Math.round(nowMs)));
 
-  return { synced: totalChanged, completed, errorKind: syncErrorKind };
+  return { synced: totalChanged, reconciled, completed, errorKind: syncErrorKind };
 }

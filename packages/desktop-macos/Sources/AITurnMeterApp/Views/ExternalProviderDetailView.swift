@@ -223,22 +223,17 @@ struct ExternalProviderDetailView: View {
 
         // Card 2: Quota Windows & Billing Totals
         VStack(alignment: .leading, spacing: 8) {
-          Text("额度与消耗")
+          Text("额度与用量")
             .font(.system(size: 12.5, weight: .semibold))
             .foregroundColor(.secondary)
             .padding(.horizontal, 2)
 
           SettingsGroupCard {
             if !windows.isEmpty {
-              ForEach(Array(windows.enumerated()), id: \.element.id) { idx, win in
-                if idx > 0 { Divider().padding(.leading, 14) }
-                externalQuotaRow(
-                  win: win,
-                  isPrimaryBillingWindow: windows.count == 1 || win.id == windows.first?.id
-                )
-              }
+              QuotaWindowList(vm: vm, windows: windows, settings: true, billingCard: card, cached: card?.stale == true)
+                .padding(14)
               Divider().padding(.leading, 14)
-            } else if let hint = card?.quotaHint ?? meta?.error, !hint.isEmpty {
+            } else if let hint = card?.displayQuotaHint ?? meta?.error, !hint.isEmpty {
               HStack(spacing: 8) {
                 Image(systemName: "exclamationmark.triangle")
                   .foregroundColor(.orange)
@@ -522,81 +517,4 @@ struct ExternalProviderDetailView: View {
       Text("将从本机插件目录删除 \(vm.externalProviderMeta(for: key)?.fileName ?? key)，不影响其他数据。")
     }
   }
-
-  private func externalQuotaBarColor(for level: QuotaHealthLevel) -> Color {
-    switch level {
-    case .normal: return WickPalette.quotaNormal
-    case .warning: return WickPalette.warning
-    case .critical: return WickPalette.critical
-    }
-  }
-
-  private func externalQuotaRow(win: CardQuotaWindow, isPrimaryBillingWindow: Bool) -> some View {
-    let pct = vm.quotaDisplayMode.displayPct(fromRemaining: win.remainingPct)
-    let clamped = min(1.0, max(0.0, pct / 100.0))
-    let pctRounded = Int(pct.rounded())
-    let barColor = externalQuotaBarColor(for: win.healthLevel)
-
-    return VStack(alignment: .leading, spacing: 6) {
-      HStack {
-        Text("\(win.title) \(vm.quotaDisplayMode.verbLabel) \(pctRounded)%")
-          .font(.system(size: 12.5, weight: .medium))
-          .monospacedDigit()
-        Spacer()
-        if let resetText = win.resetText, !resetText.isEmpty {
-          Text(resetText)
-            .font(.system(size: 11.5))
-            .monospacedDigit()
-            .foregroundColor(.secondary)
-        }
-      }
-
-      GeometryReader { geo in
-        ZStack(alignment: .leading) {
-          Capsule().fill(WickPalette.trackBackground)
-          if clamped > 0 {
-            Capsule()
-              .fill(barColor)
-              .frame(width: max(5, geo.size.width * CGFloat(clamped)))
-          }
-          if let pacePct = vm.quotaDisplayMode.displayPacePct(fromRemainingPace: win.pacePct) {
-            let paceFrac = min(1.0, max(0.0, pacePct / 100.0))
-            let paceX = min(max(0, geo.size.width - 5.0), max(0, geo.size.width * CGFloat(paceFrac) - 2.5))
-            ZStack {
-              RoundedRectangle(cornerRadius: 1)
-                .fill(Color(nsColor: .controlBackgroundColor))
-                .frame(width: 5.0, height: 8)
-              RoundedRectangle(cornerRadius: 0.75)
-                .fill(WickPalette.paceGreen)
-                .frame(width: 2.0, height: 8)
-            }
-            .offset(x: paceX)
-          }
-        }
-      }
-      .frame(height: 6)
-
-      let resolvedSub: String? = {
-        let card = vm.usageData?.cards?[key]
-        if isPrimaryBillingWindow,
-           vm.quotaDisplayMode == .used,
-           let b = card?.billingSummary,
-           let limit = b.periodLimit, limit > 0,
-           let used = b.periodCost ?? b.periodRemaining.map({ max(0, limit - $0) }) {
-          let curSym = card?.resolvedCurrencySymbol ?? "$"
-          return "已用 \(PrivacyRedactor.redactCost(MeterFormat.money(used, symbol: curSym), enabled: vm.privacyMode)) / 限额 \(PrivacyRedactor.redactCost(MeterFormat.money(limit, symbol: curSym), enabled: vm.privacyMode))"
-        }
-        return win.subtitle.map { PrivacyRedactor.redactText($0, enabled: vm.privacyMode) }
-      }()
-      if let sub = resolvedSub, !sub.isEmpty {
-        Text(sub)
-          .font(.system(size: 11))
-          .monospacedDigit()
-          .foregroundColor(.secondary)
-      }
-    }
-    .padding(.horizontal, 14)
-    .padding(.vertical, 11)
-  }
 }
-

@@ -8,123 +8,76 @@ private struct ProviderSwitcherBar: View {
   @Binding var selection: String
   @State private var hoveredKey: String? = nil
 
-  private func isToolAvailable(_ key: String) -> Bool {
-    if vm.isExternalProvider(key) {
-      return vm.externalProviderMeta(for: key) != nil || vm.usageData?.cards?[key] != nil
-    }
-    if vm.apps[key]?.installed ?? false { return true }
-    if vm.apps[key]?.latestTurn != nil { return true }
-    let card = vm.usageData?.cards?[key]
-    return !(card?.quotaWindows?.isEmpty ?? true)
-      || (card?.accountEmail != nil)
-      || ((card?.today.turnCount ?? 0) > 0)
-      || ((card?.days30.turnCount ?? 0) > 0)
-  }
-
-  private func indicatorFraction(for key: String, installed: Bool, active: Bool) -> Double {
-    guard key != "all", installed, active else { return 0 }
-    if let rem = vm.usageData?.cards?[key]?.livePrimary()?.remainingPct {
-      let pct = vm.quotaDisplayMode.displayPct(fromRemaining: rem)
-      return max(0.08, min(1.0, pct / 100.0))
-    }
-    return 0
-  }
-
-  private func indicatorHealthColor(for key: String, active: Bool) -> Color {
-    guard active else { return Color.gray.opacity(0.45) }
-    if let firstWin = vm.usageData?.cards?[key]?.livePrimary() {
-      switch firstWin.healthLevel {
-      case .critical: return WickPalette.critical
-      case .warning: return WickPalette.warning
-      case .normal: break
-      }
-    }
-    return vm.toolAccentColor(for: key)
-  }
-
-  @ViewBuilder
-  private func tabButton(for key: String, index: Int, compactWidth: Bool) -> some View {
+  private func tabButton(for key: String, index: Int) -> some View {
     let isSelected = selection == key
     let isHovered = hoveredKey == key
-    let isAll = key == "all"
-    let installed = isAll || isToolAvailable(key)
-    let active = !isAll && installed && vm.isActiveOverall && vm.isToolEnabled(key)
-    let frac = indicatorFraction(for: key, installed: installed, active: active)
-    let fillColor: Color = isSelected ? .white : indicatorHealthColor(for: key, active: active)
-
-    Button {
+    let name = vm.toolShortTitle(for: key)
+    let primary = vm.isActiveOverall ? vm.menuBarCard(for: key)?.livePrimary() : nil
+    let condition = primary?.condition(at: Date(), config: vm.alertConfig)
+    let title = index < 9 ? "\(name) (⌘\(index + 1))" : name
+    let hint = primary.map { vm.quotaDisplayMode.verbLabel + " " + MeterFormat.pct(vm.quotaDisplayMode.displayPct(fromRemaining: $0.remainingPct)) }
+    return Button {
       selection = key
     } label: {
-      VStack(spacing: 3) {
-        ToolGlyph.iconView(for: key, sfSymbolOverride: vm.toolIconSymbol(for: key), size: 15)
-          .frame(height: 16)
-        Text(vm.toolShortTitle(for: key))
-          .font(.system(size: 9.5, weight: isSelected ? .semibold : .medium))
-          .lineLimit(1)
-          .minimumScaleFactor(0.72)
-          .frame(height: 13)
-          .padding(.horizontal, 2)
-
-        GeometryReader { geo in
-          ZStack(alignment: .leading) {
-            Capsule()
-              .fill(isAll ? Color.clear : (isSelected ? Color.white.opacity(0.35) : Color.primary.opacity(0.12)))
-            if !isAll && frac > 0 {
-              Capsule()
-                .fill(fillColor)
-                .frame(width: max(4, geo.size.width * CGFloat(frac)))
-            }
+      ToolGlyph.iconView(for: key, sfSymbolOverride: vm.toolIconSymbol(for: key), size: 17)
+        .frame(width: 19, height: 19)
+        .foregroundColor(isSelected ? WickPalette.accent : (isHovered ? .primary : .secondary))
+        .overlay(alignment: .topTrailing) {
+          if key != "all", let condition, condition.needsAttention {
+            Circle().fill(condition.tint).frame(width: 5, height: 5).offset(x: 5, y: -1)
           }
         }
-        .frame(height: 2)
-        .padding(.horizontal, 6)
-      }
-      .foregroundColor(
-        isSelected
-          ? .white
-          : (isHovered
-              ? .primary
-              : (installed ? .secondary : .secondary.opacity(0.55)))
-      )
-      .frame(minWidth: compactWidth ? 54 : nil, maxWidth: compactWidth ? nil : .infinity)
-      .padding(.vertical, 5)
-      .padding(.horizontal, compactWidth ? 4 : 2)
-      .background(
-        RoundedRectangle(cornerRadius: 6, style: .continuous)
-          .fill(isSelected ? WickPalette.accentFill : (isHovered ? WickPalette.surfaceSubtle : Color.clear))
-      )
-      .contentShape(Rectangle())
+        .frame(maxWidth: .infinity).frame(height: 30)
+        .background(RoundedRectangle(cornerRadius: 7, style: .continuous)
+          .fill(isSelected ? WickPalette.accent.opacity(0.11) : (isHovered ? WickPalette.cardHoverFill : .clear)))
+        .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
-    .help(index < 9 ? "\(vm.toolShortTitle(for: key)) (⌘\(index + 1))" : vm.toolShortTitle(for: key))
+    .accessibilityLabel(name)
+    .accessibilityAddTraits(isSelected ? .isSelected : [])
+    .help([title, hint].compactMap { $0 }.joined(separator: " · "))
     .onHover { inside in
       if inside { hoveredKey = key }
       else if hoveredKey == key { hoveredKey = nil }
     }
   }
 
+  // Keep the current tab visible even when selected by a keyboard shortcut.
+  private var visibleKeys: [String] {
+    guard switcherKeys.count > 6 else { return switcherKeys }
+    var keys = Array(switcherKeys.prefix(5))
+    if !keys.contains(selection), switcherKeys.contains(selection) { keys[4] = selection }
+    return keys
+  }
+
   var body: some View {
-    Group {
-      if switcherKeys.count > 5 {
-        ScrollView(.horizontal, showsIndicators: false) {
-          HStack(spacing: 4) {
-            ForEach(Array(switcherKeys.enumerated()), id: \.element) { idx, key in
-              tabButton(for: key, index: idx, compactWidth: true)
-            }
+    let keys = visibleKeys
+    let overflow = switcherKeys.filter { !keys.contains($0) }
+    HStack(spacing: 4) {
+      ForEach(keys, id: \.self) { key in
+        tabButton(for: key, index: switcherKeys.firstIndex(of: key) ?? 0)
+      }
+      if !overflow.isEmpty {
+        Menu {
+          ForEach(overflow, id: \.self) { key in
+            Button(vm.toolShortTitle(for: key)) { selection = key }
           }
-          .padding(.horizontal, 10)
+        } label: {
+          Image(systemName: "ellipsis")
+            .font(.system(size: 14, weight: .medium))
+            .foregroundColor(.secondary)
+            .frame(width: 36, height: 30)
+            .contentShape(Rectangle())
         }
-      } else {
-        HStack(spacing: 4) {
-          ForEach(Array(switcherKeys.enumerated()), id: \.element) { idx, key in
-            tabButton(for: key, index: idx, compactWidth: false)
-          }
-        }
-        .padding(.horizontal, 10)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("选择其他软件")
       }
     }
-    .padding(.top, 7)
-    .padding(.bottom, 5)
+    .padding(.horizontal, 10)
+    .padding(.vertical, 7)
     .onChange(of: switcherKeys) { keys in
       if !keys.contains(selection) {
         selection = "all"
@@ -176,9 +129,12 @@ private struct MiniUsageBarsView: View {
             .monospacedDigit()
             .foregroundColor(.primary)
             .lineLimit(1)
+        } else {
+          Text(useCostScale ? "近 30 天费用" : "近 30 天用量")
+            .font(.system(size: 10.5, weight: .medium)).foregroundColor(.secondary)
         }
         Spacer()
-        Text(peakLabel)
+        Text("峰值 " + peakLabel)
           .font(.system(size: 10.5, weight: .medium))
           .monospacedDigit()
           .foregroundColor(.secondary)
@@ -236,21 +192,28 @@ private struct CodexBarStyleCardView: View {
   @ObservedObject var vm: MeterViewModel
   let selection: String
   let card: CodexBarCardSnapshot
+  let openOverview: () -> Void
+  let openProvider: (String) -> Void
   var onLoginRequested: (String) -> Void = { _ in }
   var onOpenSession: ((CardSessionSummary) -> Void)? = nil
+  @AppStorage("atm.popover.expandUsage") private var expandUsage = true
   @State private var isCardHovered: Bool = false
   @State private var expandedAccountTool: String?
 
   private var quotaUpdateLabel: String {
     if vm.usageRefreshFailed { return "刷新失败 · 上次数据" }
     if vm.usageLoading { return "刷新中…" }
-    if vm.usageData?.quotaPartial == true { return "部分额度待刷新" }
+    if card.quotaWindows?.first?.clientCache == true { return "客户端缓存" }
+    if vm.usageData?.quotaPartial == true { return "部分额度未同步" }
+    if selection == "antigravity", !card.antigravityQuotaAccounts.isEmpty {
+      return "\(card.antigravityQuotaAccounts.count) 个账号"
+    }
     if card.stale == true {
       let time = MeterFormat.timeText(card.quotaFetchedAtMs)
       return time.isEmpty ? "上次成功查询" : "上次查询 \(time)"
     }
     if selection == "antigravity" {
-      if card.quotaWindows?.isEmpty != false { return "额度待刷新" }
+      if card.quotaWindows?.isEmpty != false { return "额度未同步" }
       if let time = card.quotaFetchedAtMs { return "额度更新于 \(MeterFormat.timeText(time))" }
     }
     return vm.relativeUpdateLabel()
@@ -279,26 +242,7 @@ private struct CodexBarStyleCardView: View {
         }
         .buttonStyle(.plain)
         if expanded {
-          ForEach(accounts) { acc in
-            HStack(spacing: 5) {
-              let name = acc.label.map { PrivacyRedactor.redactText($0, enabled: vm.privacyMode) }
-                ?? PrivacyRedactor.redactEmail(acc.accountEmail ?? acc.id, enabled: vm.privacyMode)
-              Text(name).lineLimit(1).truncationMode(.middle)
-              Spacer(minLength: 4)
-              if acc.stale == true {
-                Text("上次查询 \(MeterFormat.timeText(acc.fetchedAtMs))")
-              }
-              if let hint = acc.quotaHint, hint.hasSuffix("待刷新") {
-                Text(hint).foregroundColor(WickPalette.warning)
-              } else if let first = acc.quotaWindows?.first {
-                let pct = Int(vm.quotaDisplayMode.displayPct(fromRemaining: first.remainingPct).rounded())
-                Text("\(first.title)\(vm.quotaDisplayMode.verbLabel) \(pct)%")
-              } else {
-                Text("待刷新").foregroundColor(WickPalette.warning)
-              }
-            }
-            .monospacedDigit()
-          }
+          AccountQuotaList(vm: vm, accounts: accounts)
         }
       }
       .font(.system(size: 10, weight: .medium))
@@ -348,6 +292,7 @@ private struct CodexBarStyleCardView: View {
     if vm.apps[key]?.latestTurn != nil { return true }
     let c = vm.usageData?.cards?[key]
     return !(c?.quotaWindows?.isEmpty ?? true)
+      || (key == "antigravity" && c?.antigravityQuotaAccounts.isEmpty == false)
       || c?.accountEmail != nil
       || ((c?.today.turnCount ?? 0) > 0)
       || ((c?.days30.turnCount ?? 0) > 0)
@@ -419,71 +364,6 @@ private struct CodexBarStyleCardView: View {
     return sessions.filter { $0.isActive == true }.count
   }
 
-  private func toggleQuotaDisplayMode() {
-    vm.setQuotaDisplayMode(vm.quotaDisplayMode == .remaining ? .used : .remaining)
-  }
-
-  private func quotaFillColor(for level: QuotaHealthLevel) -> Color {
-    switch level {
-    case .normal:
-      return WickPalette.quotaNormal
-    case .warning:
-      return WickPalette.warning
-    case .critical:
-      return WickPalette.critical
-    }
-  }
-
-  private func quotaPctLabelColor(for level: QuotaHealthLevel) -> Color {
-    switch level {
-    case .critical: return WickPalette.critical
-    case .warning: return WickPalette.warning
-    case .normal: return .primary
-    }
-  }
-
-  private enum QuotaDisplayItem: Identifiable {
-    case paired(group: String, primary: CardQuotaWindow, secondary: CardQuotaWindow)
-    case single(CardQuotaWindow)
-
-    var id: String {
-      switch self {
-      case .paired(let group, let p, let s): return "pair:\(group):\(p.id):\(s.id)"
-      case .single(let w): return w.id
-      }
-    }
-  }
-
-  private func groupedQuotaItems(from windows: [CardQuotaWindow]) -> [QuotaDisplayItem] {
-    guard !isAll else { return windows.map { .single($0) } }
-    var consumed = Set<Int>()
-    var items: [QuotaDisplayItem] = []
-
-    for i in windows.indices {
-      if consumed.contains(i) { continue }
-      let w = windows[i]
-      if let grp = w.group?.trimmingCharacters(in: .whitespacesAndNewlines), !grp.isEmpty,
-         let kind = w.windowKind?.lowercased(), (kind == "5h" || kind == "weekly") {
-        let partnerKind = (kind == "5h") ? "weekly" : "5h"
-        if let j = windows.indices.first(where: { idx in
-          idx > i && !consumed.contains(idx) &&
-          windows[idx].group?.trimmingCharacters(in: .whitespacesAndNewlines) == grp &&
-          windows[idx].windowKind?.lowercased() == partnerKind
-        }) {
-          consumed.insert(i)
-          consumed.insert(j)
-          let fiveH = (kind == "5h") ? w : windows[j]
-          let weekly = (kind == "weekly") ? w : windows[j]
-          items.append(.paired(group: grp, primary: fiveH, secondary: weekly))
-          continue
-        }
-      }
-      consumed.insert(i)
-      items.append(.single(w))
-    }
-    return items
-  }
-
   private var dividerLine: some View {
     Rectangle()
       .fill(Color.primary.opacity(0.08))
@@ -491,7 +371,7 @@ private struct CodexBarStyleCardView: View {
   }
 
   var body: some View {
-    let baseRawWindows = (card.quotaWindows ?? []).filter { $0.isCurrent(at: Date()) }
+    let baseRawWindows = card.quotaWindows ?? []
     let rawWindows: [CardQuotaWindow] = {
       if selection == "claude" && !vm.claudeQuotaEnabled { return [] }
       if isAll && !vm.claudeQuotaEnabled { return baseRawWindows.filter { $0.id != "overview-claude" } }
@@ -519,95 +399,54 @@ private struct CodexBarStyleCardView: View {
         return (key: key, meta: meta, card: extCard)
       }
     }()
-    let showModeToggle = !windows.isEmpty || isBillingOnlyExternal
+    let agAccounts = selection == "antigravity" ? card.antigravityQuotaAccounts : []
+    let accountGroup = ProviderAccountSnapshot.sharedQuotaGroup(in: agAccounts)
+    let agOverview = isAll && vm.isToolEnabled("antigravity") && vm.showsPopoverTab(for: "antigravity")
+      ? vm.usageData?.cards?["antigravity"]?.antigravityQuotaAccounts ?? [] : []
+    let hasQuota = !agAccounts.isEmpty || !windows.isEmpty
     let displayEmail = (selection == "claude" && !vm.claudeQuotaEnabled) ? nil : card.accountEmail
     let displayPlan = (selection == "claude" && !vm.claudeQuotaEnabled) ? nil : card.planTitle
 
-    VStack(alignment: .leading, spacing: 8) {
-      // Card Header (CodexBar compact density: concise title + Email / Plan)
-      HStack(alignment: .top) {
-        VStack(alignment: .leading, spacing: 1.5) {
-          HStack(spacing: 5) {
-            Text(headerTitle)
-              .font(.system(size: 13.5, weight: .bold))
-              .foregroundColor(primaryText)
-            if !isAll,
-               let inc = vm.incidentStatus(for: selection),
-               inc.indicator != "none" && inc.indicator != "unknown" {
-              Circle()
-                .fill(inc.indicator == "critical" || inc.indicator == "major" ? Color.red : Color.orange)
-                .frame(width: 6.5, height: 6.5)
-                .help("\(inc.description)\(inc.incidents.first.map { "：\($0.name)" } ?? "")")
-            }
-          }
-          HStack(spacing: 5) {
-            Text(quotaUpdateLabel)
-              .font(.system(size: 10))
-              .foregroundColor(secondaryText)
-            if showModeToggle {
-              Button(action: toggleQuotaDisplayMode) {
-                HStack(spacing: 2) {
-                  Text(vm.quotaDisplayMode.verbLabel)
-                  Image(systemName: "arrow.left.arrow.right")
-                    .font(.system(size: 7.5, weight: .semibold))
-                }
-                .font(.system(size: 9, weight: .medium))
-                .foregroundColor(.secondary)
-                .padding(.horizontal, 5)
-                .padding(.vertical, 1)
-                .background(
-                  Capsule()
-                    .fill(Color.primary.opacity(0.07))
-                )
-              }
-              .buttonStyle(.plain)
-              .help("点击切换显示剩余 / 已用比例")
-            }
-          }
-        }
-
-        Spacer(minLength: 6)
-
-        VStack(alignment: .trailing, spacing: 1.5) {
-          Text(displayEmail.map { PrivacyRedactor.redactEmail($0, enabled: vm.privacyMode) } ?? statusLabel)
-            .font(.system(size: 11.5, weight: .semibold))
-            .foregroundColor(primaryText)
-            .lineLimit(1)
-          Text(vm.privacyMode ? (isExternal ? "外部插件" : "本地监控") : displayPlan ?? (isExternal ? "外部插件" : "本地监控"))
-            .font(.system(size: 10))
-            .foregroundColor(secondaryText)
-            .lineLimit(1)
-          if displayEmail != nil, vm.shouldLaunchWithInlineTPS(selection), let entry = vm.apps[selection],
-             let status = entry.inlineStatusText {
-            Text(status)
-              .font(.system(size: 10))
-              .foregroundColor(secondaryText)
-              .help(vm.privacyMode ? "隐私模式已开启" : (entry.inlinePageDetail ?? status))
-          }
-        }
-      }
-
+    VStack(alignment: .leading, spacing: 6) {
+      header(email: displayEmail, plan: displayPlan, accountCount: agAccounts.count,
+             accountGroup: accountGroup)
       dividerLine
 
-      // Primary Quota Windows (Remaining % + Reset countdown + Pace marker)
-      if !windows.isEmpty || !overviewOnlyExternalAlerts.isEmpty {
+      if refreshAccounts && vm.antigravityRefreshFailed {
+        Text("Antigravity 刷新失败，保留上次记录。").font(.caption).foregroundColor(WickPalette.warning)
+      } else if vm.usageRefreshFailed {
+        Text("刷新失败，保留上次记录。").font(.caption).foregroundColor(WickPalette.warning)
+      }
+
+      if !agAccounts.isEmpty && (displayEmail != nil || windows.isEmpty) {
+        AccountQuotaList(vm: vm, accounts: agAccounts, isAntigravity: true, groupInHeader: accountGroup)
+      } else if !windows.isEmpty || !overviewOnlyExternalAlerts.isEmpty || agOverview.count > 1 {
         VStack(alignment: .leading, spacing: 7.5) {
-          if selection == "antigravity", let hint = card.quotaHint, hint.hasSuffix("待刷新") {
-            Text(hint).font(.system(size: 10)).foregroundColor(WickPalette.warning)
+          if !isAll, let title = MeterFormat.pendingQuotaTitle(card.quotaHint) {
+            Text((vm.privacyMode ? "额度" : title) + " · 新周期未同步")
+              .font(.system(size: 11)).foregroundColor(.secondary)
+              .help("上个周期已结束，尚未获取新额度。点击右上角刷新或按 ⌘R。")
           }
           if !windows.isEmpty {
-            let items = groupedQuotaItems(from: windows)
-            ForEach(items) { item in
-              switch item {
-              case .paired(let group, let primary, let secondary):
-                pairedQuotaBlock(group: group, primary: primary, secondary: secondary)
-              case .single(let win):
-                quotaBlock(
-                  win: win,
-                  isPrimaryBillingWindow: windows.count == 1 || win.id == windows.first?.id
-                )
+            QuotaWindowList(vm: vm, windows: windows, billingCard: isExternal ? card : nil, cached: card.stale == true,
+                            openProvider: isAll ? openProvider : nil, providerTitle: isAll ? nil : headerTitle)
+          }
+          if agOverview.count > 1 {
+            Button {
+              vm.popoverSelection = "antigravity"
+            } label: {
+              HStack(spacing: 4) {
+                Image(systemName: "clock.arrow.circlepath")
+                Text("Antigravity · \(agOverview.count) 个账号")
+                Spacer()
+                Text("查看重置时间")
+                Image(systemName: "chevron.right")
               }
+              .font(.system(size: 11, weight: .medium))
+              .foregroundColor(WickPalette.accent)
+              .contentShape(Rectangle())
             }
+            .buttonStyle(.plain)
           }
           ForEach(overviewOnlyExternalAlerts, id: \.key) { item in
             overviewExternalStatusRow(key: item.key, meta: item.meta, card: item.card)
@@ -619,9 +458,9 @@ private struct CodexBarStyleCardView: View {
             isAll
               ? "正在同步客户端登录与额度信息…"
               : (isExternal
-                  ? (vm.resumingProviders.contains(selection) ? "正在恢复登录态…" : (card.quotaHint ?? "等待外部插件返回配额数据"))
+                  ? (vm.resumingProviders.contains(selection) ? "正在恢复登录态…" : (card.displayQuotaHint ?? "等待外部插件返回配额数据"))
                   : (((vm.apps[selection]?.installed ?? false) || hasCliActivity)
-                      ? (card.quotaHint ?? (
+                      ? (card.displayQuotaHint ?? (
                           selection == "cursor"
                             ? (vm.hasCursorCookie
                                 ? "未读取到套餐限额 · 请重新登录"
@@ -675,7 +514,13 @@ private struct CodexBarStyleCardView: View {
         }
       }
 
-      otherAccounts
+      if agAccounts.isEmpty {
+        otherAccounts
+      } else if displayEmail == nil && !windows.isEmpty {
+        // Anonymous live data cannot be attributed to a named account.
+        dividerLine
+        AccountQuotaList(vm: vm, accounts: agAccounts, isAntigravity: true, groupInHeader: accountGroup)
+      }
 
       if !isBillingOnlyExternal, !(selection == "claude" && !vm.claudeQuotaEnabled), let resetCredits = card.resetCreditsText, !resetCredits.isEmpty {
         if selection == "cursor" || selection == "claude" {
@@ -689,13 +534,6 @@ private struct CodexBarStyleCardView: View {
                 .font(.system(size: 11.5, weight: .medium))
                 .monospacedDigit()
                 .foregroundColor(primaryText)
-                .lineLimit(1)
-            }
-            if let cycleReset = card.quotaWindows?.first?.resetText, !cycleReset.isEmpty {
-              Text(cycleReset)
-                .font(.system(size: 10))
-                .monospacedDigit()
-                .foregroundColor(secondaryText)
                 .lineLimit(1)
             }
           }
@@ -757,76 +595,116 @@ private struct CodexBarStyleCardView: View {
 
       dividerLine
 
-      // Cost & Usage Grid
-      if isBillingOnlyExternal {
-        let b = card.billingSummary
-        let periodLabel = b?.periodLabel ?? "本月"
-        let periodUsed: Double? = b?.periodCost ?? {
-          if let limit = b?.periodLimit, let rem = b?.periodRemaining {
-            return max(0, limit - rem)
-          }
-          return nil
-        }()
-        if vm.quotaDisplayMode == .used, let used = periodUsed {
-          VStack(alignment: .leading, spacing: 8) {
-            VStack(alignment: .leading, spacing: 1) {
-              Text("\(periodLabel)已消耗")
-                .font(.system(size: 10.5))
-                .foregroundColor(secondaryText)
-              Text(PrivacyRedactor.redactCost(MeterFormat.money(used, symbol: curSym), enabled: vm.privacyMode))
-                .font(.system(size: 26, weight: .bold))
-                .monospacedDigit()
-                .foregroundColor(primaryText)
-            }
-          }
-        } else if let rem = b?.periodRemaining {
-          VStack(alignment: .leading, spacing: 8) {
-            VStack(alignment: .leading, spacing: 1) {
-              Text("\(periodLabel)剩余余额")
-                .font(.system(size: 10.5))
-                .foregroundColor(secondaryText)
-              Text(PrivacyRedactor.redactCost(MeterFormat.money(rem, symbol: curSym), enabled: vm.privacyMode))
-                .font(.system(size: 26, weight: .bold))
-                .monospacedDigit()
-                .foregroundColor(primaryText)
-            }
-          }
-        }
+      let canCollapse = !isBillingOnlyExternal && (hasQuota || agOverview.count > 1)
+      if canCollapse && !expandUsage {
+        usageDisclosure
       } else {
-        VStack(alignment: .leading, spacing: 6) {
-          HStack(spacing: 12) {
-            usageColumn("今日", cost: card.today.costUsd, tokens: card.today.totalTokens)
-            Divider().frame(height: 32)
-            usageColumn("本月", cost: card.monthToDate.costUsd, tokens: card.monthToDate.totalTokens)
+        usageDetails(canCollapse: canCollapse)
+      }
+    }
+    .padding(.horizontal, 14)
+    .padding(.vertical, 8)
+  }
+
+  private var refreshAccounts: Bool {
+    (isAll || selection == "antigravity") && vm.canRefreshAntigravity
+  }
+
+  private func header(email: String?, plan: String?, accountCount: Int, accountGroup: String?) -> some View {
+    let refreshing = vm.usageLoading || (refreshAccounts && vm.antigravityRefreshing)
+    let refreshLabel = isAll ? "刷新全部额度" : (refreshAccounts ? "刷新 Antigravity 所有账号" : "刷新额度")
+    return VStack(alignment: .leading, spacing: 4) {
+      HStack(spacing: 8) {
+        Text(isAll ? "额度概览" : headerTitle)
+          .font(.system(size: 14, weight: .semibold))
+          .lineLimit(1)
+        if !isAll, let incident = vm.incidentStatus(for: selection),
+           !["none","unknown"].contains(incident.indicator) {
+          Circle()
+            .fill(["critical","major"].contains(incident.indicator) ? Color.red : Color.orange)
+            .frame(width: 6, height: 6).help(incident.description)
+        }
+        if isAll {
+          Text(quotaUpdateLabel).font(.system(size: 10.5)).foregroundColor(.secondary).lineLimit(1)
+        } else if accountCount > 0 {
+          Text([accountGroup, "\(accountCount) 个账号"].compactMap { $0 }.joined(separator: " · "))
+            .font(.system(size: 11)).foregroundColor(.secondary).lineLimit(1)
+        } else if !vm.privacyMode, let plan {
+          Text(plan).font(.system(size: 11)).foregroundColor(.secondary).lineLimit(1)
+        }
+        Spacer(minLength: 2)
+        if isAll {
+          Button("查看全部", action: openOverview)
+            .buttonStyle(.link).font(.system(size: 11))
+            .help("打开额度总览，比较各个软件及账号")
+        }
+        Button {
+          vm.refreshDoctorAndBootstrap()
+          if refreshAccounts { vm.refreshAntigravityAccounts() }
+          else { vm.fetchUsageSummary(forceRefresh: true) }
+        } label: {
+          Group {
+            if refreshing { ProgressView().controlSize(.small) }
+            else { Image(systemName: "arrow.clockwise").font(.system(size: 13, weight: .medium)) }
           }
-          if !isExternal && card.today.turnCount > 0 {
-            HStack {
-              Text("\(card.today.turnCount) 轮 · \(card.today.callCount) 次调用")
-              Spacer()
-              if let rate = card.today.cacheRatePct {
-                Text("今日缓存命中 \(MeterFormat.pct(rate))")
-              }
-            }
-            .font(.system(size: 10).monospacedDigit())
-            .foregroundColor(secondaryText)
-          }
-          if let missing = card.month?.unpricedTurnCount, missing > 0 {
-            Text("本月 \(missing) 轮未完整计价 · 金额为下限")
-              .font(.system(size: 10))
-              .foregroundColor(WickPalette.warning)
+          .frame(width: 24, height: 22).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).disabled(refreshing)
+        .keyboardShortcut("r", modifiers: .command)
+        .accessibilityLabel(refreshLabel)
+        .help(refreshLabel + "  ⌘R")
+      }
+      if !isAll && accountCount == 0 {
+        HStack(spacing: 5) {
+          Text(email.map { PrivacyRedactor.redactEmail($0, enabled: vm.privacyMode) } ?? statusLabel)
+            .truncationMode(.middle)
+          Spacer(minLength: 2)
+          Text(quotaUpdateLabel).fixedSize()
+          if card.quotaWindows?.first?.clientCache == true, vm.apps[selection]?.appPath != nil {
+            Button("打开 " + headerTitle) { vm.openClientApp(selection) }
+              .buttonStyle(.link).disabled(vm.busy)
+              .help("打开客户端并登录后同步最新额度")
           }
         }
+        .lineLimit(1).font(.system(size: 11)).foregroundColor(.secondary)
       }
+    }
+  }
 
-      // 30-day Mini Usage Chart
-      if vm.menuBarConfig.popoverSections.showMiniChart && !isBillingOnlyExternal && !card.daily30.isEmpty {
-        MiniUsageBarsView(
-          points: card.daily30,
-          currencySymbol: curSym,
-          billingOnly: isBillingOnlyExternal,
-          privacyMode: vm.privacyMode
-        )
+  private var usageDisclosure: some View {
+    let today = PrivacyRedactor.redactCost(MeterFormat.money(card.today.costUsd, symbol: curSym), enabled: vm.privacyMode)
+    let month = card.monthToDate.menuCost(symbol: curSym, privacy: vm.privacyMode)
+    return Button {
+      expandUsage = true
+    } label: {
+      HStack(spacing: 7) {
+        Image(systemName: "chart.bar").font(.system(size: 12))
+        if card.today.costUsd == nil && card.monthToDate.costUsd == nil {
+          Text("用量详情").fontWeight(.medium)
+        } else {
+          Text(isExternal ? "今日" : "今日估算")
+          Text(today).fontWeight(.medium).foregroundColor(.primary)
+          Text("·")
+          Text("本月")
+          Text(month).fontWeight(.medium).foregroundColor(.primary)
+        }
+        Spacer(minLength: 0)
+        Image(systemName: "chevron.down")
+          .font(.system(size: 10, weight: .medium))
       }
+      .monospacedDigit().font(.system(size: 11.5))
+      .lineLimit(1).minimumScaleFactor(0.83)
+      .foregroundColor(.secondary)
+      .padding(.vertical, 3)
+      .contentShape(Rectangle())
+    }
+    .buttonStyle(.plain)
+    .help([vm.privacyMode ? nil : card.month?.partialCostExplanation, "展开用量详情、趋势与最近会话"].compactMap { $0 }.joined(separator: "\n"))
+  }
+
+  private func usageDetails(canCollapse: Bool) -> some View {
+    VStack(alignment: .leading, spacing: 8) {
+      costSummary(canCollapse: canCollapse)
 
       // Recent Rolling 7-day Windows
       if !visibleWindows.isEmpty {
@@ -866,7 +744,8 @@ private struct CodexBarStyleCardView: View {
         recentSessionsSection(sessions: visibleSessions, activeCount: activeSessionCount)
       }
 
-      if !isBillingOnlyExternal && vm.menuBarConfig.popoverSections.showFooterModelInfo {
+      if !isBillingOnlyExternal && vm.menuBarConfig.popoverSections.showFooterModelInfo &&
+         (card.topModel != nil || resolvedTpsBadge != nil) {
         HStack(spacing: 6) {
           if let topModel = card.topModel {
             Text("常用 \(topModel)").lineLimit(1).truncationMode(.middle)
@@ -883,233 +762,108 @@ private struct CodexBarStyleCardView: View {
         Text(note).font(.system(size: 10)).foregroundColor(secondaryText).lineLimit(2)
       }
     }
-    .padding(.horizontal, 10)
-    .padding(.vertical, 8)
+  }
+
+  private func costSummary(canCollapse: Bool) -> some View {
+    VStack(alignment: .leading, spacing: 8) {
+      // Cost & Usage Grid
+      if isBillingOnlyExternal {
+        let b = card.billingSummary
+        let periodLabel = b?.periodLabel ?? "本月"
+        let periodUsed: Double? = b?.periodCost ?? {
+          if let limit = b?.periodLimit, let rem = b?.periodRemaining {
+            return max(0, limit - rem)
+          }
+          return nil
+        }()
+        if vm.quotaDisplayMode == .used, let used = periodUsed {
+          VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 1) {
+              Text("\(periodLabel)已消耗")
+                .font(.system(size: 10.5))
+                .foregroundColor(secondaryText)
+              Text(PrivacyRedactor.redactCost(MeterFormat.money(used, symbol: curSym), enabled: vm.privacyMode))
+                .font(.system(size: 26, weight: .bold))
+                .monospacedDigit()
+                .foregroundColor(primaryText)
+            }
+          }
+        } else if let rem = b?.periodRemaining {
+          VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 1) {
+              Text("\(periodLabel)剩余余额")
+                .font(.system(size: 10.5))
+                .foregroundColor(secondaryText)
+              Text(PrivacyRedactor.redactCost(MeterFormat.money(rem, symbol: curSym), enabled: vm.privacyMode))
+                .font(.system(size: 26, weight: .bold))
+                .monospacedDigit()
+                .foregroundColor(primaryText)
+            }
+          }
+        }
+      } else {
+        VStack(alignment: .leading, spacing: 6) {
+          HStack(spacing: 18) {
+            let today = PrivacyRedactor.redactCost(MeterFormat.money(card.today.costUsd, symbol: curSym), enabled: vm.privacyMode)
+            let month = card.monthToDate
+            usageColumn("今日", amount: today, tokens: card.today.totalTokens)
+            usageColumn("本月", amount: month.menuCost(symbol: curSym, privacy: vm.privacyMode), tokens: month.totalTokens,
+                        explanation: vm.privacyMode ? nil : month.partialCostExplanation)
+          }
+          .overlay { Rectangle().fill(WickPalette.surfaceBorder).frame(width: 1, height: 32) }
+          .overlay(alignment: .topTrailing) {
+            if canCollapse {
+              Button {
+                CostHistoryFlyoutController.shared.hideImmediately()
+                expandUsage = false
+              } label: {
+                Image(systemName: "chevron.up")
+                  .font(.system(size: 11, weight: .medium))
+                  .foregroundColor(.secondary)
+                  .frame(width: 22, height: 18)
+                  .contentShape(Rectangle())
+              }
+              .buttonStyle(.plain)
+              .accessibilityLabel("收起用量详情")
+              .help("收起用量详情")
+              .offset(y: -2)
+            }
+          }
+          if !isExternal && card.today.turnCount > 0 {
+            HStack {
+              Text("\(card.today.countLabel) · \(card.today.modelCalls) 次调用").lineLimit(1).minimumScaleFactor(0.85)
+              Spacer()
+              if let rate = card.today.cacheRatePct {
+                Text("今日缓存命中 \(MeterFormat.pct(rate))")
+              }
+            }
+            .font(.system(size: 10).monospacedDigit())
+            .foregroundColor(secondaryText)
+          }
+        }
+      }
+
+      // 30-day Mini Usage Chart
+      if vm.menuBarConfig.popoverSections.showMiniChart && !isBillingOnlyExternal && !card.daily30.isEmpty {
+        MiniUsageBarsView(
+          points: card.daily30,
+          currencySymbol: curSym,
+          billingOnly: isBillingOnlyExternal,
+          privacyMode: vm.privacyMode
+        )
+      }
+    }
+    .frame(maxWidth: .infinity, alignment: .leading)
     .background(
-      RoundedRectangle(cornerRadius: 8, style: .continuous)
+      RoundedRectangle(cornerRadius: 7, style: .continuous)
         .fill(isCardHovered ? WickPalette.cardHoverFill : Color.clear)
+        .padding(-4)
     )
-    .overlay(
-      RoundedRectangle(cornerRadius: 8, style: .continuous)
-        .strokeBorder(isCardHovered ? WickPalette.cardHoverBorder : Color.clear, lineWidth: 1)
-    )
-    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
     .animation(.easeOut(duration: 0.14), value: isCardHovered)
     .contentShape(Rectangle())
     .onHover { inside in
       isCardHovered = inside
       CostHistoryFlyoutController.shared.setCardHovered(inside, vm: vm, card: card, selection: selection)
-    }
-    .padding(.horizontal, 6)
-  }
-
-  private func pairedQuotaBlock(
-    group: String,
-    primary: CardQuotaWindow,
-    secondary: CardQuotaWindow
-  ) -> some View {
-    VStack(alignment: .leading, spacing: 3.5) {
-      Text(group)
-        .font(.system(size: 11.5, weight: .semibold))
-        .foregroundColor(primaryText)
-        .lineLimit(1)
-
-      HStack(alignment: .top, spacing: 8) {
-        miniQuotaColumn(win: primary, kindLabel: "5h")
-        miniQuotaColumn(win: secondary, kindLabel: "每周")
-      }
-    }
-  }
-
-  private func miniQuotaColumn(win: CardQuotaWindow, kindLabel: String) -> some View {
-    let pct = vm.quotaDisplayMode.displayPct(fromRemaining: win.remainingPct)
-    let clamped = min(1.0, max(0.0, pct / 100.0))
-    let pctRounded = Int(pct.rounded())
-    let health = win.healthLevel
-    let trackColor = WickPalette.trackBackground
-    let fillColor = quotaFillColor(for: health)
-    let tickColor = Color.primary.opacity(0.14)
-
-    let reset = win.resetText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-    let subtitle = PrivacyRedactor.redactText(win.subtitle?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "", enabled: vm.privacyMode)
-    let captionText = reset.isEmpty ? subtitle : reset
-    let helpText = subtitle.isEmpty ? reset : subtitle
-    let title = PrivacyRedactor.quotaTitle(win.title, id: win.id, enabled: vm.privacyMode)
-
-    return VStack(alignment: .leading, spacing: 2.5) {
-      Button(action: toggleQuotaDisplayMode) {
-        HStack(spacing: 3) {
-          Text(kindLabel)
-            .font(.system(size: 10, weight: .medium))
-            .foregroundColor(secondaryText)
-            .lineLimit(1)
-          Spacer(minLength: 2)
-          Text("\(vm.quotaDisplayMode.verbLabel) \(pctRounded)%")
-            .font(.system(size: 10.5, weight: .semibold))
-            .monospacedDigit()
-            .foregroundColor(quotaPctLabelColor(for: health))
-            .lineLimit(1)
-            .minimumScaleFactor(0.85)
-        }
-        .contentShape(Rectangle())
-      }
-      .buttonStyle(.plain)
-      .help("点击切换显示剩余 / 已用比例")
-
-      GeometryReader { geo in
-        ZStack(alignment: .leading) {
-          Capsule()
-            .fill(trackColor)
-          if clamped > 0 {
-            Capsule()
-              .fill(fillColor)
-              .frame(width: max(4, geo.size.width * CGFloat(clamped)))
-          }
-          HStack {
-            Spacer()
-            Rectangle().fill(tickColor).frame(width: 1, height: 5.5)
-            Spacer()
-            Rectangle().fill(tickColor).frame(width: 1, height: 5.5)
-            Spacer()
-            Rectangle().fill(tickColor).frame(width: 1, height: 5.5)
-            Spacer()
-          }
-          if let pacePct = vm.quotaDisplayMode.displayPacePct(fromRemainingPace: win.pacePct) {
-            let paceFrac = min(1.0, max(0.0, pacePct / 100.0))
-            let paceX = min(max(0, geo.size.width - 4.0), max(0, geo.size.width * CGFloat(paceFrac) - 2.0))
-            ZStack {
-              RoundedRectangle(cornerRadius: 1)
-                .fill(Color(nsColor: .windowBackgroundColor).opacity(0.92))
-                .frame(width: 4.5, height: 7.0)
-              RoundedRectangle(cornerRadius: 0.75)
-                .fill(WickPalette.paceGreen)
-                .frame(width: 2.0, height: 7.0)
-            }
-            .offset(x: paceX)
-          }
-        }
-      }
-      .frame(height: 5.5)
-      .help(helpText)
-
-      if !captionText.isEmpty {
-        Text(captionText)
-          .font(.system(size: 9.5))
-          .monospacedDigit()
-          .foregroundColor(.secondary)
-          .lineLimit(1)
-          .minimumScaleFactor(0.8)
-          .help(helpText)
-      }
-    }
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .accessibilityElement(children: .combine)
-    .accessibilityLabel("\(title.isEmpty ? kindLabel : title)配额")
-    .accessibilityValue("\(vm.quotaDisplayMode.verbLabel) \(pctRounded)%\(captionText.isEmpty ? "" : "，\(captionText)")")
-  }
-
-  private func quotaBlock(win: CardQuotaWindow, isPrimaryBillingWindow: Bool) -> some View {
-    let pct = vm.quotaDisplayMode.displayPct(fromRemaining: win.remainingPct)
-    let clamped = min(1.0, max(0.0, pct / 100.0))
-    let pctRounded = Int(pct.rounded())
-    let health = win.healthLevel
-    let trackColor = WickPalette.trackBackground
-    let fillColor = quotaFillColor(for: health)
-    let tickColor = Color.primary.opacity(0.14)
-
-    return VStack(alignment: .leading, spacing: 3.5) {
-      HStack(spacing: 6) {
-        Button(action: toggleQuotaDisplayMode) {
-          Text("\(PrivacyRedactor.quotaTitle(win.title, id: win.id, enabled: vm.privacyMode)) \(vm.quotaDisplayMode.verbLabel) \(pctRounded)%")
-            .font(.system(size: 12, weight: .semibold))
-            .monospacedDigit()
-            .foregroundColor(quotaPctLabelColor(for: health))
-            .lineLimit(1)
-            .minimumScaleFactor(0.85)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .help("点击切换显示剩余 / 已用比例")
-        Spacer(minLength: 4)
-        if let resetText = win.resetText, !resetText.isEmpty {
-          Text(resetText)
-            .font(.system(size: 10))
-            .monospacedDigit()
-            .foregroundColor(.secondary)
-            .lineLimit(1)
-            .minimumScaleFactor(0.85)
-        }
-      }
-
-      GeometryReader { geo in
-        ZStack(alignment: .leading) {
-          Capsule()
-            .fill(trackColor)
-          if clamped > 0 {
-            Capsule()
-              .fill(fillColor)
-              .frame(width: max(4, geo.size.width * CGFloat(clamped)))
-          }
-          // Subtle 25/50/75 tick marks
-          HStack {
-            Spacer()
-            Rectangle().fill(tickColor).frame(width: 1, height: 6)
-            Spacer()
-            Rectangle().fill(tickColor).frame(width: 1, height: 6)
-            Spacer()
-            Rectangle().fill(tickColor).frame(width: 1, height: 6)
-            Spacer()
-          }
-          // Linear pace marker with crisp background punch-out border
-          if let pacePct = vm.quotaDisplayMode.displayPacePct(fromRemainingPace: win.pacePct) {
-            let paceFrac = min(1.0, max(0.0, pacePct / 100.0))
-            let paceX = min(max(0, geo.size.width - 5.0), max(0, geo.size.width * CGFloat(paceFrac) - 2.5))
-            ZStack {
-              RoundedRectangle(cornerRadius: 1)
-                .fill(Color(nsColor: .windowBackgroundColor).opacity(0.92))
-                .frame(width: 5.0, height: 7.5)
-              RoundedRectangle(cornerRadius: 0.75)
-                .fill(WickPalette.paceGreen)
-                .frame(width: 2.0, height: 7.5)
-            }
-            .offset(x: paceX)
-          }
-        }
-      }
-      .frame(height: 6)
-
-      let resolvedSub: String? = {
-        if isBillingOnlyExternal,
-           isPrimaryBillingWindow,
-           vm.quotaDisplayMode == .used,
-           let b = card.billingSummary,
-           let limit = b.periodLimit, limit > 0,
-           let used = b.periodCost ?? b.periodRemaining.map({ max(0, limit - $0) }) {
-          return "已用 \(PrivacyRedactor.redactCost(MeterFormat.money(used, symbol: curSym), enabled: vm.privacyMode)) / 限额 \(PrivacyRedactor.redactCost(MeterFormat.money(limit, symbol: curSym), enabled: vm.privacyMode))"
-        }
-        if isAll,
-           vm.quotaDisplayMode == .used,
-           win.id.hasPrefix("overview-ext:"),
-           !(win.subtitle?.contains("已用") ?? false) {
-          let extKey = String(win.id.dropFirst("overview-".count))
-          if let extCard = vm.usageData?.cards?[extKey],
-             let b = extCard.billingSummary,
-             let limit = b.periodLimit, limit > 0,
-             let used = b.periodCost ?? b.periodRemaining.map({ max(0, limit - $0) }) {
-            let extSym = extCard.resolvedCurrencySymbol
-            return "已用 \(PrivacyRedactor.redactCost(MeterFormat.money(used, symbol: extSym), enabled: vm.privacyMode)) / 限额 \(PrivacyRedactor.redactCost(MeterFormat.money(limit, symbol: extSym), enabled: vm.privacyMode))"
-          }
-        }
-        return win.subtitle.map { PrivacyRedactor.redactText($0, enabled: vm.privacyMode) }
-      }()
-      if let sub = resolvedSub, !sub.isEmpty {
-        Text(sub)
-          .font(.system(size: 10))
-          .monospacedDigit()
-          .foregroundColor(secondaryText)
-          .lineLimit(1)
-          .minimumScaleFactor(0.85)
-      }
     }
   }
 
@@ -1121,7 +875,7 @@ private struct CodexBarStyleCardView: View {
     let isResuming = vm.resumingProviders.contains(key)
     let hintText: String = isResuming
       ? "正在恢复登录态…"
-      : (card?.quotaHint ?? meta.error ?? card?.statusText ?? "等待配额数据")
+      : (card?.displayQuotaHint ?? meta.error ?? card?.statusText ?? "等待配额数据")
 
     return HStack(spacing: 6) {
       VStack(alignment: .leading, spacing: 1.5) {
@@ -1129,7 +883,7 @@ private struct CodexBarStyleCardView: View {
           .font(.system(size: 12, weight: .semibold))
           .foregroundColor(primaryText)
           .lineLimit(1)
-        Text(vm.privacyMode ? "额度待刷新" : hintText)
+        Text(vm.privacyMode ? "额度未同步" : hintText)
           .font(.system(size: 10))
           .foregroundColor(secondaryText)
           .lineLimit(1)
@@ -1269,8 +1023,7 @@ private struct CodexBarStyleCardView: View {
     return "\(delta / 86400) 天前"
   }
 
-  private func usageColumn(_ period: String, cost: Double?, tokens: Int) -> some View {
-    let amount = PrivacyRedactor.redactCost(MeterFormat.money(cost, symbol: curSym), enabled: vm.privacyMode)
+  private func usageColumn(_ period: String, amount: String, tokens: Int, explanation: String? = nil) -> some View {
     let volume = PrivacyRedactor.redactTokens(MeterFormat.tokens(tokens), enabled: vm.privacyMode)
     return VStack(alignment: .leading, spacing: 3) {
       Text(isExternal ? period : "\(period)估算")
@@ -1281,58 +1034,34 @@ private struct CodexBarStyleCardView: View {
       }
       .lineLimit(1).minimumScaleFactor(0.78).monospacedDigit()
     }
-    .frame(maxWidth: .infinity, alignment: .leading)
-    .help(isExternal ? "服务商用量" : "按 API 价格折算，含输入与输出 Token")
+    .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+    .help(explanation ?? (isExternal ? "服务商用量" : "按 API 价格折算，含输入与输出 Token"))
   }
 }
 
-private struct PopoverActionRow: View {
+private struct ToolbarAction: View {
   let title: String
-  var shortcut: String? = nil
-  var trailingSymbol: String? = nil
-  var badgeText: String? = nil
-  var isLoading: Bool = false
+  let symbol: String
+  var showTitle = true
   var action: () -> Void
-
-  @State private var hovering = false
+  @State private var hovered = false
 
   var body: some View {
     Button(action: action) {
-      HStack(spacing: 6) {
-        Text(title)
-          .font(.system(size: 12))
-          .foregroundColor(hovering ? .white : .primary)
-        if isLoading {
-          ProgressView().controlSize(.mini)
-        }
-        Spacer()
-        if let badge = badgeText, !badge.isEmpty {
-          Text(badge)
-            .font(.system(size: 10))
-            .foregroundColor(hovering ? .white.opacity(0.9) : .secondary)
-        }
-        if let trailing = trailingSymbol {
-          Image(systemName: trailing)
-            .font(.system(size: 10, weight: .semibold))
-            .foregroundColor(hovering ? .white : .secondary)
-        }
-        if let shortcut = shortcut {
-          Text(shortcut)
-            .font(.system(size: 10.5))
-            .foregroundColor(hovering ? .white.opacity(0.9) : .secondary)
-        }
+      HStack(spacing: 5) {
+        Image(systemName: symbol).font(.system(size: 12.5))
+        if showTitle { Text(title).font(.system(size: 11.5, weight: .medium)) }
       }
-      .padding(.horizontal, 9)
-      .padding(.vertical, 4)
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .background(
-        RoundedRectangle(cornerRadius: 6, style: .continuous)
-          .fill(hovering ? WickPalette.accentFill : Color.clear)
-      )
+      .foregroundColor(hovered ? WickPalette.accent : .primary.opacity(0.82))
+      .padding(.horizontal, 7)
+      .frame(height: 26)
+      .background(RoundedRectangle(cornerRadius: 6).fill(hovered ? WickPalette.cardHoverFill : .clear))
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
-    .onHover { hovering = $0 }
+    .accessibilityLabel(title)
+    .help(title)
+    .onHover { hovered = $0 }
   }
 }
 
@@ -1355,6 +1084,7 @@ private struct PopoverContentHeightKey: PreferenceKey {
 }
 
 struct MenuBarPopoverView: View {
+  static let width: CGFloat = 310
   @ObservedObject var vm: MeterViewModel
   let onOpenMainTab: (MainTab?) -> Void
   let onCheckUpdates: () -> Void
@@ -1370,6 +1100,7 @@ struct MenuBarPopoverView: View {
     if vm.apps[key]?.latestTurn != nil { return true }
     let card = vm.usageData?.cards?[key]
     return !(card?.quotaWindows?.isEmpty ?? true)
+      || (key == "antigravity" && card?.antigravityQuotaAccounts.isEmpty == false)
       || (card?.accountEmail != nil)
       || ((card?.today.turnCount ?? 0) > 0)
       || ((card?.days30.turnCount ?? 0) > 0)
@@ -1397,7 +1128,7 @@ struct MenuBarPopoverView: View {
   }
 
   private var activeCard: CodexBarCardSnapshot {
-    if let snapshot = vm.usageData?.cards?[effectiveSelection] {
+    if let snapshot = vm.menuBarCard(for: effectiveSelection) {
       return snapshot
     }
     let todayTotals = effectiveSelection == "all" ? vm.todaySummary : nil
@@ -1406,8 +1137,8 @@ struct MenuBarPopoverView: View {
       totalTokens: todayTotals?.totalTokens ?? 0,
       totalInputTokens: todayTotals?.totalInputTokens ?? 0,
       outputTokens: todayTotals?.outputTokens ?? 0,
-      turnCount: todayTotals?.turnCount ?? 0,
-      callCount: todayTotals?.callCount ?? 0,
+      turnCount: todayTotals?.conversationTurnCount ?? 0,
+      callCount: todayTotals?.modelCalls ?? 0,
       cacheRatePct: todayTotals?.cacheRatePct,
       avgTps: todayTotals?.avgTps,
       cacheSavingsUsd: todayTotals?.cacheSavingsUsd
@@ -1415,7 +1146,7 @@ struct MenuBarPopoverView: View {
     let emptyWin = CardWindowMetrics(
       costUsd: todayTotals?.estimatedCostUsd,
       totalTokens: todayTotals?.totalTokens ?? 0,
-      turnCount: todayTotals?.turnCount ?? 0
+      turnCount: todayTotals?.conversationTurnCount ?? 0
     )
     return CodexBarCardSnapshot(
       accountEmail: nil,
@@ -1475,62 +1206,40 @@ struct MenuBarPopoverView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 5)
-      } else {
-        Spacer().frame(height: 4)
       }
 
-      Divider().padding(.horizontal, 10)
-
-      VStack(spacing: 1) {
+      Divider().padding(.horizontal, 12)
+      HStack(spacing: 2) {
+        ToolbarAction(title: "用量", symbol: "chart.bar.xaxis") {
+          onClosePopover()
+          onOpenMainTab(.usage)
+        }
+        ToolbarAction(title: "轮次", symbol: "clock.arrow.circlepath") {
+          onClosePopover()
+          onOpenMainTab(.turns)
+        }
         if let rawUrl = activeCard.detailUrl ?? vm.externalProviderMeta(for: effectiveSelection)?.detailUrl,
-           let url = URL(string: rawUrl),
-           CookieUtils.isAllowedExternalUrl(url) {
-          PopoverActionRow(title: "打开控制台", trailingSymbol: "arrow.up.right") {
+           let url = URL(string: rawUrl), CookieUtils.isAllowedExternalUrl(url) {
+          ToolbarAction(title: "控制台", symbol: "arrow.up.right.square") {
             onClosePopover()
             NSWorkspace.shared.open(url)
           }
         }
-
-        PopoverActionRow(title: "用量仪表盘") {
-          onClosePopover()
-          onOpenMainTab(.usage)
-        }
-
-        PopoverActionRow(title: "最近轮次") {
-          onClosePopover()
-          onOpenMainTab(.turns)
-        }
-      }
-      .padding(.horizontal, 6)
-      .padding(.vertical, 3)
-
-      Divider().padding(.horizontal, 10)
-
-      VStack(spacing: 1) {
-        PopoverActionRow(title: vm.usageRefreshFailed ? "重试刷新" : "刷新", shortcut: "⌘ R", isLoading: vm.usageLoading) {
-          vm.refreshDoctorAndBootstrap()
-          vm.fetchUsageSummary(silent: false, forceRefresh: true)
-        }
-        .keyboardShortcut("r", modifiers: .command)
-
-        PopoverActionRow(title: "设置...", shortcut: "⌘ ,") {
-          let targetPane: SettingsPane = effectiveSelection == "all"
-            ? .general
-            : .provider(effectiveSelection)
+        Spacer(minLength: 2)
+        ToolbarAction(title: "设置", symbol: "gearshape") {
+          let targetPane: SettingsPane = effectiveSelection == "all" ? .general : .provider(effectiveSelection)
           onClosePopover()
           vm.openSettingsPane(targetPane)
           onOpenMainTab(nil)
         }
         .keyboardShortcut(",", modifiers: .command)
-
-        PopoverActionRow(title: "退出", shortcut: "⌘ Q") {
+        ToolbarAction(title: "退出 Wick", symbol: "power", showTitle: false) {
           NSApp.terminate(nil)
         }
         .keyboardShortcut("q", modifiers: .command)
       }
-      .padding(.horizontal, 6)
-      .padding(.top, 3)
-      .padding(.bottom, 6)
+      .padding(.horizontal, 10)
+      .padding(.vertical, 6)
     }
     .fixedSize(horizontal: false, vertical: true)
     .background(
@@ -1554,6 +1263,20 @@ struct MenuBarPopoverView: View {
           vm: vm,
           selection: effectiveSelection,
           card: activeCard,
+          openOverview: {
+            onClosePopover()
+            vm.openSettingsPane(.quotas)
+            onOpenMainTab(nil)
+          },
+          openProvider: { key in
+            if tabs.contains(key) {
+              vm.popoverSelection = key
+            } else {
+              onClosePopover()
+              vm.openSettingsPane(.provider(key))
+              onOpenMainTab(nil)
+            }
+          },
           onLoginRequested: { key in
             onClosePopover()
             onOpenMainTab(nil)
@@ -1608,7 +1331,8 @@ struct MenuBarPopoverView: View {
         }
       }
     )
-    .frame(minWidth: 310, idealWidth: 310, maxWidth: 310, maxHeight: .infinity, alignment: .top)
+    .frame(minWidth: Self.width, idealWidth: Self.width, maxWidth: Self.width, maxHeight: .infinity, alignment: .top)
+    .background(WickPalette.surfaceCanvas.opacity(0.90))
     .onPreferenceChange(PopoverContentHeightKey.self) { heights in
       if heights.card > 0, abs(measuredCardHeight - heights.card) > 0.5 {
         measuredCardHeight = heights.card

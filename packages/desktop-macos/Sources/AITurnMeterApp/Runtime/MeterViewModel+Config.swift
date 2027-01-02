@@ -58,6 +58,11 @@ extension MeterViewModel {
     }
   }
 
+  func menuBarCard(for key: String) -> CodexBarCardSnapshot? {
+    guard let card = usageData?.cards?[key] else { return nil }
+    return menuBarConfig.popoverSections.menuBarCard(card, for: key)
+  }
+
   func buildMenuBarRenderSnapshot(useSampleFallback: Bool = false) -> MenuBarRenderSnapshot {
     let enabledOrdered = orderedAllProviderKeys.filter { isToolEnabled($0) }
     var labels: [String: String] = [:]
@@ -79,11 +84,13 @@ extension MeterViewModel {
       }
     }
 
+    var cards = usageData?.cards ?? [:]
+    cards["antigravity"] = menuBarCard(for: "antigravity")
     return MenuBarRenderSnapshot(
       isActiveOverall: isActiveOverall,
       orderedProviderKeys: enabledOrdered,
       providerLabels: labels,
-      cards: usageData?.cards ?? [:],
+      cards: cards,
       todayFallback: todaySummary,
       latestTurn: bestTurn?.turn,
       useSampleFallback: useSampleFallback,

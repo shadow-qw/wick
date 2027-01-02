@@ -6,13 +6,14 @@ export const ROLLUP_AU_TRIGGER_SQL = `
   DROP TRIGGER IF EXISTS tr_turns_rollup_au;
   CREATE TRIGGER tr_turns_rollup_au
   AFTER UPDATE OF
-    tool, model, workspace_path, call_count, total_input_tokens, uncached_input_tokens,
+    tool, host, model, workspace_path, call_count, total_input_tokens, uncached_input_tokens,
     cache_read_tokens, cache_write_tokens, output_tokens, timed_output_tokens, thinking_tokens, tps,
     cached_cost_usd, cached_savings_usd, cached_cost_priced, cached_cost_partial, local_day
   ON turns
   WHEN (
     OLD.local_day IS NOT NEW.local_day
     OR OLD.tool IS NOT NEW.tool
+    OR OLD.host IS NOT NEW.host
     OR COALESCE(NULLIF(TRIM(OLD.model), ''), 'unknown') IS NOT COALESCE(NULLIF(TRIM(NEW.model), ''), 'unknown')
     OR COALESCE(TRIM(OLD.workspace_path), '') IS NOT COALESCE(TRIM(NEW.workspace_path), '')
     OR MAX(1, COALESCE(OLD.call_count, 1)) IS NOT MAX(1, COALESCE(NEW.call_count, 1))
@@ -32,6 +33,7 @@ export const ROLLUP_AU_TRIGGER_SQL = `
   BEGIN
     UPDATE daily_rollup SET
       turn_count = turn_count - 1,
+      cloud_count = cloud_count - CASE WHEN OLD.host = 'cursor-cloud' THEN 1 ELSE 0 END,
       call_count = call_count - MAX(1, COALESCE(OLD.call_count, 1)),
       total_input_tokens = total_input_tokens - COALESCE(OLD.total_input_tokens, 0),
       uncached_input_tokens = uncached_input_tokens - COALESCE(OLD.uncached_input_tokens, 0),
@@ -59,7 +61,7 @@ export const ROLLUP_AU_TRIGGER_SQL = `
       AND turn_count <= 0;
     INSERT INTO daily_rollup (
       local_day, tool, model, workspace_path,
-      turn_count, call_count, total_input_tokens, uncached_input_tokens,
+      turn_count, cloud_count, call_count, total_input_tokens, uncached_input_tokens,
       cache_read_tokens, cache_write_tokens, output_tokens, thinking_tokens,
       tps_output_sum, tps_duration_sec_sum, cost_usd_sum, savings_usd_sum,
       priced_turn_count, unpriced_turn_count
@@ -70,6 +72,7 @@ export const ROLLUP_AU_TRIGGER_SQL = `
       COALESCE(NULLIF(TRIM(NEW.model), ''), 'unknown'),
       COALESCE(TRIM(NEW.workspace_path), ''),
       1,
+      CASE WHEN NEW.host = 'cursor-cloud' THEN 1 ELSE 0 END,
       MAX(1, COALESCE(NEW.call_count, 1)),
       COALESCE(NEW.total_input_tokens, 0),
       COALESCE(NEW.uncached_input_tokens, 0),
@@ -87,6 +90,7 @@ export const ROLLUP_AU_TRIGGER_SQL = `
     WHERE NEW.local_day != ''
     ON CONFLICT(local_day, tool, model, workspace_path) DO UPDATE SET
       turn_count = daily_rollup.turn_count + excluded.turn_count,
+      cloud_count = daily_rollup.cloud_count + excluded.cloud_count,
       call_count = daily_rollup.call_count + excluded.call_count,
       total_input_tokens = daily_rollup.total_input_tokens + excluded.total_input_tokens,
       uncached_input_tokens = daily_rollup.uncached_input_tokens + excluded.uncached_input_tokens,
@@ -165,6 +169,18 @@ export function initStoreSchema(db, dbPath = ':memory:') {
       local_day TEXT NOT NULL DEFAULT '',
       account_id TEXT
     );
+
+    CREATE TABLE IF NOT EXISTS cursor_bill_matches (
+      event_uid TEXT PRIMARY KEY,
+      hook_uid TEXT NOT NULL,
+      amount REAL NOT NULL,
+      full_bill INTEGER NOT NULL,
+      pending_json TEXT
+    ) WITHOUT ROWID;
+    CREATE INDEX IF NOT EXISTS idx_cursor_bill_hook ON cursor_bill_matches(hook_uid);
+    CREATE TRIGGER IF NOT EXISTS tr_cursor_bill_cleanup AFTER DELETE ON turns
+      WHEN OLD.tool='cursor' AND OLD.host!='cursor-cloud'
+      BEGIN DELETE FROM cursor_bill_matches WHERE hook_uid=OLD.turn_uid; END;
 
     CREATE INDEX IF NOT EXISTS idx_turns_completed ON turns(completed_at_ms DESC);
     CREATE INDEX IF NOT EXISTS idx_turns_tool_completed ON turns(tool, completed_at_ms DESC);
@@ -417,6 +433,7 @@ export function initStoreSchema(db, dbPath = ':memory:') {
       model TEXT NOT NULL,
       workspace_path TEXT NOT NULL,
       turn_count INTEGER NOT NULL DEFAULT 0,
+      cloud_count INTEGER NOT NULL DEFAULT 0,
       call_count INTEGER NOT NULL DEFAULT 0,
       total_input_tokens INTEGER NOT NULL DEFAULT 0,
       uncached_input_tokens INTEGER NOT NULL DEFAULT 0,
@@ -435,6 +452,11 @@ export function initStoreSchema(db, dbPath = ':memory:') {
     CREATE INDEX IF NOT EXISTS idx_daily_rollup_tool_day
       ON daily_rollup(tool, local_day);
 
+  `);
+  if (!db.prepare('PRAGMA table_info(daily_rollup)').all().some(c => c.name === 'cloud_count')) {
+    db.exec('ALTER TABLE daily_rollup ADD COLUMN cloud_count INTEGER NOT NULL DEFAULT 0');
+  }
+  db.exec(`
     DROP TRIGGER IF EXISTS tr_turns_rollup_ai;
     CREATE TRIGGER tr_turns_rollup_ai
     AFTER INSERT ON turns
@@ -442,7 +464,7 @@ export function initStoreSchema(db, dbPath = ':memory:') {
     BEGIN
       INSERT INTO daily_rollup (
         local_day, tool, model, workspace_path,
-        turn_count, call_count, total_input_tokens, uncached_input_tokens,
+        turn_count, cloud_count, call_count, total_input_tokens, uncached_input_tokens,
         cache_read_tokens, cache_write_tokens, output_tokens, thinking_tokens,
         tps_output_sum, tps_duration_sec_sum, cost_usd_sum, savings_usd_sum,
         priced_turn_count, unpriced_turn_count
@@ -452,6 +474,7 @@ export function initStoreSchema(db, dbPath = ':memory:') {
         COALESCE(NULLIF(TRIM(NEW.model), ''), 'unknown'),
         COALESCE(TRIM(NEW.workspace_path), ''),
         1,
+        CASE WHEN NEW.host = 'cursor-cloud' THEN 1 ELSE 0 END,
         MAX(1, COALESCE(NEW.call_count, 1)),
         COALESCE(NEW.total_input_tokens, 0),
         COALESCE(NEW.uncached_input_tokens, 0),
@@ -468,6 +491,7 @@ export function initStoreSchema(db, dbPath = ':memory:') {
       )
       ON CONFLICT(local_day, tool, model, workspace_path) DO UPDATE SET
         turn_count = daily_rollup.turn_count + excluded.turn_count,
+        cloud_count = daily_rollup.cloud_count + excluded.cloud_count,
         call_count = daily_rollup.call_count + excluded.call_count,
         total_input_tokens = daily_rollup.total_input_tokens + excluded.total_input_tokens,
         uncached_input_tokens = daily_rollup.uncached_input_tokens + excluded.uncached_input_tokens,
@@ -490,6 +514,7 @@ export function initStoreSchema(db, dbPath = ':memory:') {
     BEGIN
       UPDATE daily_rollup SET
         turn_count = turn_count - 1,
+        cloud_count = cloud_count - CASE WHEN OLD.host = 'cursor-cloud' THEN 1 ELSE 0 END,
         call_count = call_count - MAX(1, COALESCE(OLD.call_count, 1)),
         total_input_tokens = total_input_tokens - COALESCE(OLD.total_input_tokens, 0),
         uncached_input_tokens = uncached_input_tokens - COALESCE(OLD.uncached_input_tokens, 0),

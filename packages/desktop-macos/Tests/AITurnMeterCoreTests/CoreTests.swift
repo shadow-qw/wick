@@ -476,6 +476,20 @@ struct AITurnMeterCoreTests {
     )
   }
 
+  @Test("Hidden Antigravity Claude / GPT fallback is excluded from overview and status indicators")
+  func antigravityOverviewFilter() {
+    let sections = PopoverSectionsConfig(showAntigravityClaudeGPTQuota: false)
+    let overview = makeCard(quotaWindows: [
+      CardQuotaWindow(id: "overview-antigravity-0", title: "Antigravity", remainingPct: 72, sourceWindowId: "ag-gemini-5h"),
+      CardQuotaWindow(id: "overview-antigravity-1", title: "Antigravity", remainingPct: 12, sourceWindowId: "ag-claude-gpt"),
+      CardQuotaWindow(id: "overview-claude", title: "Claude", remainingPct: 55)
+    ])
+    let filtered = sections.menuBarCard(overview, for: "all")
+    #expect(filtered.quotaWindows?.map(\.id) == ["overview-antigravity-0", "overview-claude"])
+    let card = makeCard(quotaWindows: [CardQuotaWindow(id: "ag-claude-gpt-5h", title: "Claude / GPT", remainingPct: 12)])
+    #expect(sections.menuBarCard(card, for: "antigravity").livePrimary() == nil)
+  }
+
   @Test("Account changes and historical data cannot trigger false quota events")
   func quotaIdentityAndExpiry() {
     var evaluator = QuotaAlertEvaluator()
@@ -1068,7 +1082,7 @@ struct AITurnMeterCoreTests {
     let codexCard = CodexBarCardSnapshot(
       accountEmail: nil,
       planTitle: nil,
-      quotaWindows: [CardQuotaWindow(id: "5h", title: "5h", remainingPct: 75)],
+      quotaWindows: [CardQuotaWindow(id: "5h", title: "5h", remainingPct: 75.5)],
       resetCreditsText: nil,
       quotaHint: nil,
       latestTpsText: nil,
@@ -1192,7 +1206,7 @@ struct AITurnMeterCoreTests {
       quotaDisplayMode: .remaining,
       snapshot: snapshot
     )
-    #expect(nonAdjOut == "Codex 剩75% · 司内 剩60% · $5.20 + ¥35.00 · 司内 ¥600")
+    #expect(nonAdjOut == "Codex 剩75.5% · 司内 剩60% · $5.20 + ¥35.00 · 司内 ¥600")
 
     // 4. Sample fallback populates metrics even when daemon is inactive / has no live cards
     let emptySnapshot = MenuBarRenderSnapshot(
